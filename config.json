@@ -13,6 +13,9 @@
   "tool_result_chars": 1800,
   "history_turns": 2,
   "history_budget_chars": 900,
+  "long_answer_chars": 400,
+  "mcp_timeout": 30,
+  "audit_log": true,
   "system_prompt": "",
   "agent_system_prompt": ""
 }

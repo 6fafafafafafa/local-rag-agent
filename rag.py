@@ -8,10 +8,10 @@
   python rag.py search "问题"    只看召回片段，不调用生成模型（最快）
   python rag.py list             列出已索引的文件
 
-支持格式：.txt / .md / .docx / .pdf（pypdf）/ .xlsx（openpyxl）/ .pptx；txt 自动识别 UTF-8 与 GBK。
+支持格式：.txt / .md / .docx / .pdf（pypdf）/ .xlsx（openpyxl）/ .xls（xlrd）/ .pptx / .csv / .tsv / .html；txt 自动识别 UTF-8 与 GBK。
 依赖：本机 Ollama 已安装 qwen3.5:4b（生成）与 bge-m3（向量）。
-配置：同目录 config.json（首次运行自动生成）可改模型、召回数、分块、提示词等，改完重启生效。
-所有数据都在同目录的 rag.db（SQLite 单文件）里。
+配置：同目录 config.json（首次运行自动生成）可改模型、召回数、分块、提示词等；可用 rag.update_config() 或界面“设置”热更新，无需重启。
+所有数据都在同目录的 rag.db（SQLite 单文件）里；审计日志在 logs/audit.log。
 """
 import argparse
 import array
@@ -28,6 +28,7 @@ import urllib.error
 import urllib.request
 import zipfile
 import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 
 import mcp_client
 
@@ -42,7 +43,8 @@ if getattr(sys, "frozen", False):
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("RAG_DB") or os.path.join(HERE, "rag.db")
-CONFIG_PATH = os.path.join(HERE, "config.json")
+CONFIG_PATH = os.environ.get("RAG_CONFIG") or os.path.join(HERE, "config.json")
+LOG_DIR = os.path.join(HERE, "logs")
 DEFAULT_CONFIG = {
     "chat_model": "qwen3.5:4b",
     "embed_model": "bge-m3",
@@ -58,9 +60,30 @@ DEFAULT_CONFIG = {
     "tool_result_chars": 1800,
     "history_turns": 2,
     "history_budget_chars": 900,
+    "long_answer_chars": 400,
+    "mcp_timeout": 30,
+    "audit_log": True,
     "system_prompt": "",
     "agent_system_prompt": "",
 }
+_INT_RANGES = {
+    "top_k": (1, 20),
+    "chunk_size": (100, 2000),
+    "chunk_overlap": (0, 500),
+    "num_ctx": (1024, 32768),
+    "num_predict": (64, 4096),
+    "search_budget_chars": (200, 20000),
+    "tool_result_chars": (200, 20000),
+    "history_turns": (0, 10),
+    "history_budget_chars": (0, 5000),
+    "long_answer_chars": (100, 4000),
+    "mcp_timeout": (5, 300),
+}
+_FLOAT_RANGES = {"temperature": (0.0, 1.5)}
+_STR_KEYS = ("chat_model", "embed_model", "default_dir", "keep_alive", "system_prompt", "agent_system_prompt")
+_KEEP_ALIVE_RE = re.compile(r"^(-1|0|\d+[smh]?)$")
+SUPPORTED_EXT = {".md", ".markdown", ".txt", ".docx", ".pdf", ".xlsx", ".pptx",
+                 ".xls", ".csv", ".tsv", ".html", ".htm"}
 
 
 def load_config():
@@ -91,22 +114,145 @@ def load_config():
     return cfg
 
 
-CONFIG = load_config()
+BUILTIN_SYSTEM_PROMPT = (
+    "你是一个本地资料检索助手。只能依据用户给出的【资料片段】回答，不得使用片段以外的知识。"
+    "每个结论后用 [编号] 标注来源，例如 [1][2]。如果片段里找不到答案，直接回答“资料库中没有找到相关内容”，不要编造。"
+    "回答简洁，使用中文。\n"
+    "输出要求（纯文本，不要 Markdown）：\n"
+    "1. 只输出普通文本，禁止使用任何 Markdown 记号：不要用 ** 加粗、* 或 - 做列表、# 做标题、` 代码、> 引用、| 做表格。\n"
+    "2. 第一句直接给结论，不要用“根据资料片段”这类开场白。\n"
+    "3. 需要分条时用「1、」「2、」「3、」开头，每条单独一行。\n"
+    "4. 引用编号 [n] 紧跟在对应结论句末，不要单独占一行，也不要重复标注。\n"
+    "5. 除用户要求展开外，整段回答控制在 120 字以内。\n"
+    "示例：片段写“试用期为 3 个月[1]”，问“试用期多久？”→ 答“试用期为 3 个月[1]。”"
+)
+
+BUILTIN_AGENT_SYSTEM_PROMPT = (
+    "你是一个本地资料检索助手，可以调用工具。\n"
+    "规则：\n"
+    "1. 凡是涉及公司制度、流程、规定、资料内容的问题，必须先调用 search_docs 工具检索，再依据返回的片段回答，不要凭记忆直接回答。\n"
+    "2. 需要列文件清单时调用 list_files；片段不够完整、需要看整篇或某章节全文时调用 read_file；涉及当前时间、员工信息等实时或业务数据时，调用名字以 mcp__ 开头的 MCP 工具。\n"
+    "3. 只能依据工具返回的内容回答，不得使用工具结果以外的知识。每个结论后用 [编号] 标注来源（编号用 search_docs 返回的编号），例如 [1][2]。\n"
+    "4. 工具结果里找不到答案时，直接回答“资料库中没有找到相关内容”，不要编造。\n"
+    "5. 输出纯文本，不要使用任何 Markdown 记号（不要 ** 加粗、* 或 - 列表、# 标题、` 代码、| 表格）；需要分条时用「1、」「2、」开头，每条单独一行。\n"
+    "6. 第一句直接给结论，不要用“根据资料片段”这类开场白；回答简洁，控制在 120 字以内。\n"
+    "7. 问候、闲聊类问题不需要调用工具，直接简短回答。\n"
+    "8. 结合上面的对话历史理解指代（如“那…呢”“刚才说的”）：问之前聊过什么、让你复述或改写上一轮回答时，直接根据历史回答，不要调用工具；需要检索时，把指代替换成历史里的具体对象再调用 search_docs。\n"
+    "示例：问“试用期多久？”→ 先调用 search_docs(query=\"试用期\")，再答“试用期为 3 个月[1]。”"
+)
+
+
+def validate_config(user):
+    """校验并规范化配置字典，返回 (规范化后的完整配置, 错误列表)。"""
+    cfg = dict(DEFAULT_CONFIG)
+    errs = []
+    if not isinstance(user, dict):
+        return cfg, ["配置必须是 JSON 对象"]
+    for k, v in user.items():
+        if k not in DEFAULT_CONFIG:
+            continue
+        if v is None:
+            continue
+        if k in _INT_RANGES:
+            try:
+                if isinstance(v, bool):
+                    raise ValueError
+                iv = int(float(str(v).strip()))
+            except Exception:
+                errs.append("%s 必须是整数" % k)
+                continue
+            lo, hi = _INT_RANGES[k]
+            if not (lo <= iv <= hi):
+                errs.append("%s 需在 %d~%d 之间" % (k, lo, hi))
+                continue
+            cfg[k] = iv
+        elif k in _FLOAT_RANGES:
+            try:
+                if isinstance(v, bool):
+                    raise ValueError
+                fv = float(str(v).strip())
+            except Exception:
+                errs.append("%s 必须是数字" % k)
+                continue
+            lo, hi = _FLOAT_RANGES[k]
+            if not (lo <= fv <= hi):
+                errs.append("%s 需在 %s~%s 之间" % (k, lo, hi))
+                continue
+            cfg[k] = fv
+        elif k == "audit_log":
+            if isinstance(v, str):
+                cfg[k] = v.strip().lower() in ("1", "true", "yes", "on")
+            else:
+                cfg[k] = bool(v)
+        elif k in _STR_KEYS:
+            s = str(v).strip()
+            if k in ("system_prompt", "agent_system_prompt"):
+                cfg[k] = str(v)
+            elif k == "keep_alive":
+                if not _KEEP_ALIVE_RE.match(s):
+                    errs.append("keep_alive 格式应为 10m / 30s / 2h / 0 / -1")
+                    continue
+                cfg[k] = s
+            else:
+                if not s:
+                    errs.append("%s 不能为空" % k)
+                    continue
+                cfg[k] = s
+    if cfg["chunk_overlap"] >= cfg["chunk_size"]:
+        errs.append("chunk_overlap 必须小于 chunk_size")
+    return cfg, errs
+
+
+def apply_config(cfg):
+    """把配置字典应用到模块级常量（供热加载使用）。"""
+    global CONFIG, CHAT_MODEL, EMBED_MODEL, CHAT_OPTIONS, CHUNK_SIZE, CHUNK_OVERLAP, TOP_K
+    global KEEP_ALIVE, SEARCH_BUDGET_CHARS, TOOL_RESULT_CHARS, HISTORY_TURNS, HISTORY_BUDGET_CHARS
+    global LONG_ANSWER_CHARS, MCP_TIMEOUT, AUDIT_LOG, SYSTEM_PROMPT, AGENT_SYSTEM_PROMPT
+    CONFIG = dict(cfg)
+    CHAT_MODEL = str(cfg["chat_model"])
+    EMBED_MODEL = str(cfg["embed_model"])
+    CHAT_OPTIONS = {"num_ctx": int(cfg["num_ctx"]), "num_predict": int(cfg["num_predict"]),
+                    "temperature": float(cfg["temperature"])}
+    CHUNK_SIZE = int(cfg["chunk_size"])
+    CHUNK_OVERLAP = int(cfg["chunk_overlap"])
+    TOP_K = int(cfg["top_k"])
+    KEEP_ALIVE = str(cfg["keep_alive"])
+    SEARCH_BUDGET_CHARS = int(cfg["search_budget_chars"])
+    TOOL_RESULT_CHARS = int(cfg["tool_result_chars"])
+    HISTORY_TURNS = int(cfg["history_turns"])
+    HISTORY_BUDGET_CHARS = int(cfg["history_budget_chars"])
+    LONG_ANSWER_CHARS = int(cfg["long_answer_chars"])
+    MCP_TIMEOUT = int(cfg["mcp_timeout"])
+    AUDIT_LOG = bool(cfg["audit_log"])
+    SYSTEM_PROMPT = str(cfg["system_prompt"]) if cfg.get("system_prompt") else BUILTIN_SYSTEM_PROMPT
+    AGENT_SYSTEM_PROMPT = (str(cfg["agent_system_prompt"]) if cfg.get("agent_system_prompt")
+                           else BUILTIN_AGENT_SYSTEM_PROMPT)
+
+
+def update_config(patch):
+    """更新 config.json 并立即热加载生效。返回 (ok, 配置字典 或 错误信息)。"""
+    if not isinstance(patch, dict):
+        return False, "参数必须是 JSON 对象"
+    cur = dict(CONFIG)
+    for k, v in patch.items():
+        if k not in DEFAULT_CONFIG:
+            return False, "未知配置项：%s" % k
+        cur[k] = v
+    cfg, errs = validate_config(cur)
+    if errs:
+        return False, "；".join(errs)
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return False, "写入 config.json 失败：%s" % e
+    apply_config(cfg)
+    return True, cfg
+
+
 OLLAMA = "http://localhost:11434"
-CHAT_MODEL = str(CONFIG["chat_model"])
-EMBED_MODEL = str(CONFIG["embed_model"])
-CHAT_OPTIONS = {"num_ctx": int(CONFIG["num_ctx"]), "num_predict": int(CONFIG["num_predict"]),
-                "temperature": float(CONFIG["temperature"])}
 EMBED_BATCH = 16
-CHUNK_SIZE = int(CONFIG["chunk_size"])
-CHUNK_OVERLAP = int(CONFIG["chunk_overlap"])
-TOP_K = int(CONFIG["top_k"])
-KEEP_ALIVE = str(CONFIG["keep_alive"])                 # 生成模型驻留时间（原来 30m，缩短以省显存）
-SEARCH_BUDGET_CHARS = int(CONFIG["search_budget_chars"])   # search_docs 返回片段的总字数上限
-TOOL_RESULT_CHARS = int(CONFIG["tool_result_chars"])       # 单条工具结果的字数上限
-HISTORY_TURNS = int(CONFIG["history_turns"])               # 多轮对话保留最近几轮问答
-HISTORY_BUDGET_CHARS = int(CONFIG["history_budget_chars"])  # 历史消息总字数上限
-SUPPORTED_EXT = {".md", ".markdown", ".txt", ".docx", ".pdf", ".xlsx", ".pptx"}
+apply_config(load_config())
 _ollama_lock = threading.RLock()   # 串行化 embed 与 chat，避免两个模型同时驻留显存
 
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -125,6 +271,41 @@ def post(path, payload, timeout=900):
         except Exception:
             pass
         raise RuntimeError("Ollama %s 返回 %s: %s" % (path, e.code, body))
+    except urllib.error.URLError as e:
+        raise RuntimeError("无法连接 Ollama（%s）：请确认 Ollama 服务已启动。%s" % (OLLAMA, getattr(e, "reason", e)))
+
+
+_ollama_cache = {"t": 0.0, "v": None}
+
+
+def ollama_status(force=False):
+    """检测 Ollama 是否可用、所需模型是否已拉取（结果缓存 10 秒）。"""
+    now = time.time()
+    cached = _ollama_cache.get("v")
+    if not force and cached and now - _ollama_cache.get("t", 0) < 10:
+        return cached
+    try:
+        with _opener.open(OLLAMA + "/api/tags", timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        models = [m.get("name") or "" for m in (data.get("models") or [])]
+
+        def has(name):
+            for n in models:
+                if n == name or n.startswith(name + ":") or name.startswith(n + ":"):
+                    return True
+            return False
+
+        missing = [m for m in (CHAT_MODEL, EMBED_MODEL) if not has(m)]
+        v = {"ok": True, "url": OLLAMA, "models": models, "missing": missing, "error": ""}
+    except Exception as e:
+        v = {"ok": False, "url": OLLAMA, "models": [], "missing": [CHAT_MODEL, EMBED_MODEL],
+             "error": "无法连接 Ollama（%s）：请先启动 Ollama 服务。%s" % (OLLAMA, getattr(e, "reason", e))}
+    _ollama_cache.update(t=now, v=v)
+    return v
+
+
+class IndexCancelled(Exception):
+    """索引任务被用户取消。"""
 
 
 def loaded_models():
@@ -153,13 +334,16 @@ def unload_if_loaded(model):
     return False
 
 
-def embed(texts, keep_alive="10m", evict_chat=False):
-    """批量向量化。evict_chat=True 时先卸载生成模型（索引阶段），避免两个模型同时占显存。"""
+def embed(texts, keep_alive="10m", evict_chat=False, progress=None, cancel=None):
+    """批量向量化。evict_chat=True 时先卸载生成模型（索引阶段），避免两个模型同时占显存。
+    progress(done, total) 用于回报进度；cancel 为 threading.Event 时可中途取消（抛 IndexCancelled）。"""
     out = []
     with _ollama_lock:
         if evict_chat:
             unload_if_loaded(CHAT_MODEL)
         for i in range(0, len(texts), EMBED_BATCH):
+            if cancel is not None and cancel.is_set():
+                raise IndexCancelled()
             batch = texts[i:i + EMBED_BATCH]
             r = None
             for attempt in range(3):
@@ -174,7 +358,14 @@ def embed(texts, keep_alive="10m", evict_chat=False):
             if not embs or len(embs) != len(batch):
                 raise RuntimeError("embedding 返回异常: " + str(r)[:200])
             out.extend(embs)
-            print("  向量化 %d/%d" % (min(i + EMBED_BATCH, len(texts)), len(texts)), flush=True)
+            done = min(i + EMBED_BATCH, len(texts))
+            if progress is not None:
+                try:
+                    progress(done, len(texts))
+                except Exception:
+                    pass
+            else:
+                print("  向量化 %d/%d" % (done, len(texts)), flush=True)
     return out
 
 
@@ -192,6 +383,45 @@ def _decode_text(raw):
     return raw.decode("utf-8", "replace")
 
 
+_BLOCK_TAGS = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+               "section", "article", "table", "ul", "ol", "pre", "blockquote"}
+
+
+class _HTMLText(HTMLParser):
+    """把 HTML 转成纯文本：跳过 script/style，块级标签换行。"""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript"):
+            self._skip += 1
+        elif tag in _BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript"):
+            if self._skip:
+                self._skip -= 1
+        elif tag in _BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self._skip and data:
+            self.parts.append(data)
+
+
+def _html_to_text(raw):
+    p = _HTMLText()
+    p.feed(raw)
+    text = "".join(p.parts)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text)
+    return text.strip()
+
+
 _parse_error = ""
 
 
@@ -203,6 +433,17 @@ def read_text(path):
     if ext in (".md", ".markdown", ".txt"):
         with open(path, "rb") as f:
             return _decode_text(f.read())
+    if ext in (".csv", ".tsv"):
+        with open(path, "rb") as f:
+            text = _decode_text(f.read())
+        return text.strip() or None
+    if ext in (".html", ".htm"):
+        with open(path, "rb") as f:
+            text = _html_to_text(_decode_text(f.read()))
+        if not text:
+            _parse_error = "HTML 中没有可提取的文字"
+            return None
+        return text
     if ext == ".docx":
         try:
             with zipfile.ZipFile(path) as z:
@@ -271,6 +512,30 @@ def read_text(path):
             _parse_error = "XLSX 是空文件"
             return None
         return "\n\n".join(parts)
+    if ext == ".xls":
+        try:
+            import xlrd
+        except ImportError:
+            _parse_error = "缺少旧版 Excel 解析器 xlrd（可 pip install xlrd，或把文件另存为 .xlsx）"
+            return None
+        try:
+            wb = xlrd.open_workbook(path)
+            parts = []
+            for sh in wb.sheets():
+                rows = []
+                for r in range(sh.nrows):
+                    cells = [str(v).strip() for v in sh.row_values(r) if str(v).strip()]
+                    if cells:
+                        rows.append("\t".join(cells))
+                if rows:
+                    parts.append("## 工作表：%s\n\n%s" % (sh.name, "\n\n".join(rows)))
+        except Exception as e:
+            _parse_error = "XLS 解析失败（%s）" % type(e).__name__
+            return None
+        if not parts:
+            _parse_error = "XLS 是空文件"
+            return None
+        return "\n\n".join(parts)
     if ext == ".pptx":
         try:
             a = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -327,8 +592,10 @@ def split_sections(text):
     return sections
 
 
-def chunk_body(body, size=CHUNK_SIZE, overlap=CHUNK_OVERLAP):
+def chunk_body(body, size=None, overlap=None):
     """按段落切块，超长段落按句切，相邻块保留尾部重叠。"""
+    size = CHUNK_SIZE if size is None else size
+    overlap = CHUNK_OVERLAP if overlap is None else overlap
     paras = [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
     units = []
     for p in paras:
@@ -374,7 +641,7 @@ def sha1_file(path):
 # ---------- 存储 ----------
 
 def connect():
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=30)
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("""CREATE TABLE IF NOT EXISTS docs(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -436,6 +703,39 @@ def db_info():
     if dirs:
         directory = "; ".join(dirs)
     return {"dir": directory, "dirs": dirs, "indexed_at": meta.get("indexed_at", ""), "docs": docs, "chunks": chunks}
+
+
+def pending_changes(info=None):
+    """对比索引库与磁盘：返回新增 / 修改 / 删除的文件数量（只看 mtime 与文件清单，很快）。"""
+    try:
+        info = info or db_info()
+        dirs = info.get("dirs") or []
+        if not dirs:
+            return {"added": 0, "modified": 0, "removed": 0, "total": 0}
+        con = connect()
+        stored = {p: m for p, m in con.execute("SELECT path, mtime FROM docs")}
+        disk = set()
+        for d in dirs:
+            if not os.path.isdir(d):
+                continue
+            for root, sub, names in os.walk(d):
+                sub[:] = [x for x in sub if not x.startswith(".") and x not in ("__pycache__", "node_modules")]
+                for n in names:
+                    if os.path.splitext(n)[1].lower() in SUPPORTED_EXT:
+                        disk.add(os.path.join(root, n))
+        added = [p for p in disk if p not in stored]
+        removed = [p for p in stored if p not in disk]
+        modified = []
+        for p in disk & set(stored):
+            try:
+                if abs(os.path.getmtime(p) - (stored[p] or 0)) > 1:
+                    modified.append(p)
+            except OSError:
+                continue
+        return {"added": len(added), "modified": len(modified), "removed": len(removed),
+                "total": len(added) + len(modified) + len(removed)}
+    except Exception:
+        return {"added": 0, "modified": 0, "removed": 0, "total": 0}
 
 
 _DIR_RE = re.compile(r"(检索|索引|搜索|知识库|资料库).{0,10}(目录|路径|位置|地址|文件夹)"
@@ -513,15 +813,55 @@ def rel(path):
     return path if r.startswith("..") else r
 
 
+def audit(event, **fields):
+    """追加一条 JSONL 审计日志到 logs/audit.log（受 config.audit_log 控制）。"""
+    if not AUDIT_LOG:
+        return
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        rec = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "event": event}
+        rec.update(fields)
+        with open(os.path.join(LOG_DIR, "audit.log"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 # ---------- 命令 ----------
 
-def cmd_index(directory):
+def index_dir(directory, progress=None, cancel=None, log=print):
+    """索引目录（可多目录），支持进度回调与取消。
+    progress(stage, done, total, message)；cancel 为 threading.Event（可选）。
+    返回 {"ok", "added", "removed", "skipped", "files", "chunks", "cancelled", "error"}。"""
+    def say(msg):
+        if log:
+            try:
+                log(msg)
+            except Exception:
+                pass
+
+    def report(stage, done, total, message):
+        if progress:
+            try:
+                progress(stage, done, total, message)
+            except Exception:
+                pass
+
     dirs = parse_dirs(directory)
+    result = {"ok": False, "added": 0, "removed": 0, "skipped": [], "files": 0, "chunks": 0,
+              "cancelled": False, "error": ""}
     if not dirs:
-        sys.exit("没有指定索引目录")
+        result["error"] = "没有指定索引目录"
+        return result
     for d in dirs:
         if not os.path.isdir(d):
-            sys.exit("目录不存在: " + d)
+            result["error"] = "目录不存在: " + d
+            return result
+    if cancel is not None and cancel.is_set():
+        result["cancelled"] = True
+        return result
+
+    report("scan", 0, 1, "扫描文件…")
     con = connect()
     files = []
     for directory in dirs:
@@ -534,7 +874,12 @@ def cmd_index(directory):
 
     existing = {p: (did, sha) for p, did, sha in con.execute("SELECT path, id, sha FROM docs")}
     seen, todo = set(), []
-    for f in files:
+    for i, f in enumerate(files, 1):
+        if cancel is not None and cancel.is_set():
+            con.close()
+            result["cancelled"] = True
+            return result
+        report("scan", i, len(files), "检查文件 %d/%d" % (i, len(files)))
         seen.add(f)
         sha = sha1_file(f)
         if f in existing and existing[f][1] == sha:
@@ -544,18 +889,28 @@ def cmd_index(directory):
         did = existing[p][0]
         con.execute("DELETE FROM chunks WHERE doc_id=?", (did,))
         con.execute("DELETE FROM docs WHERE id=?", (did,))
-        print("移除: " + rel(p))
+        result["removed"] += 1
+        say("移除: " + rel(p))
     if not todo:
         set_meta(con, dirs)
         con.commit()
-        print("索引已是最新，无需更新。")
-        return
+        report("done", 1, 1, "索引已是最新")
+        say("索引已是最新，无需更新。")
+        result.update(ok=True, files=len(files),
+                      chunks=con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+        return result
 
     items, parsed = [], {}
-    for f, sha in todo:
+    for i, (f, sha) in enumerate(todo, 1):
+        if cancel is not None and cancel.is_set():
+            con.rollback()
+            result["cancelled"] = True
+            return result
+        report("parse", i, len(todo), "解析 %d/%d：%s" % (i, len(todo), os.path.basename(f)))
         text = read_text(f)
         if text is None:
-            print("跳过（%s）: %s" % (_parse_error or "无法解析", rel(f)))
+            result["skipped"].append("%s（%s）" % (rel(f), _parse_error or "无法解析"))
+            say("跳过（%s）: %s" % (_parse_error or "无法解析", rel(f)))
             continue
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         n = 0
@@ -564,19 +919,34 @@ def cmd_index(directory):
                 items.append((f, sha, heading, c))
                 n += 1
         parsed[f] = (sha, n)
-        print("解析 %s: %d 个片段" % (rel(f), n))
+        say("解析 %s: %d 个片段" % (rel(f), n))
     if not items:
         set_meta(con, dirs)
         con.commit()
-        print("没有可索引的内容。")
-        return
+        report("done", 1, 1, "没有可索引的内容")
+        say("没有可索引的内容。")
+        result.update(ok=True, files=len(files),
+                      chunks=con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+        return result
 
-    print("开始向量化 %d 个片段（%s，首次加载约 8 秒）..." % (len(items), EMBED_MODEL))
+    say("开始向量化 %d 个片段（%s，首次加载约 8 秒）..." % (len(items), EMBED_MODEL))
+    report("embed", 0, len(items), "向量化 0/%d" % len(items))
     t0 = time.time()
-    with _ollama_lock:
-        vecs = embed([it[3] for it in items], evict_chat=True)
-        unload(EMBED_MODEL)
-    print("向量化完成，用时 %.1fs，卸载 %s 释放显存" % (time.time() - t0, EMBED_MODEL))
+    try:
+        with _ollama_lock:
+            vecs = embed([it[3] for it in items], evict_chat=True, cancel=cancel,
+                         progress=lambda d, t: report("embed", d, t, "向量化 %d/%d" % (d, t)))
+            unload(EMBED_MODEL)
+    except IndexCancelled:
+        try:
+            con.rollback()   # 回滚未提交的删除，释放写锁
+            con.close()
+        except Exception:
+            pass
+        say("已取消索引（知识库未改动）")
+        result["cancelled"] = True
+        return result
+    say("向量化完成，用时 %.1fs，卸载 %s 释放显存" % (time.time() - t0, EMBED_MODEL))
 
     for f, (sha, n) in parsed.items():
         row = con.execute("SELECT id FROM docs WHERE path=?", (f,)).fetchone()
@@ -600,7 +970,18 @@ def cmd_index(directory):
     set_meta(con, dirs)
     con.commit()
     total = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-    print("索引完成：%d 个文件，共 %d 个片段，库文件 %s" % (len(parsed), total, rel(DB_PATH)))
+    report("done", 1, 1, "索引完成：%d 个文件，共 %d 个片段" % (len(parsed), total))
+    say("索引完成：%d 个文件，共 %d 个片段，库文件 %s" % (len(parsed), total, rel(DB_PATH)))
+    result.update(ok=True, added=len(parsed), files=len(parsed), chunks=total)
+    return result
+
+
+def cmd_index(directory):
+    res = index_dir(directory)
+    if res.get("error"):
+        sys.exit(res["error"])
+    if res.get("cancelled"):
+        sys.exit("索引已取消")
 
 
 def cmd_list():
@@ -640,11 +1021,17 @@ def tokenize(s):
     return set(words) | set(grams)
 
 
-def retrieve(query, k=TOP_K):
+def retrieve(query, k=None, scope=None):
+    k = TOP_K if k is None else k
     con = connect()
     chunks = load_chunks(con)
+    if scope:
+        s = str(scope).strip().lower()
+        chunks = [c for c in chunks if s in c["path"].lower()]
     if not chunks:
-        sys.exit("索引为空，先运行: python rag.py index")
+        if scope:
+            return []
+        raise RuntimeError("索引为空，请先索引资料（python rag.py index 目录 或界面点“重建索引”）")
     qv = array.array("f", embed([query], keep_alive="1m")[0])
     qt = tokenize(query)
     for c in chunks:
@@ -724,6 +1111,30 @@ def _trim_history(messages, keep_recent=2, old_limit=300):
     return out
 
 
+_PRONOUN_RE = re.compile(r"^(那|那么|这|它|他|她|这个|那个|这些|那些|上述|前面|上面|刚才|刚刚)"
+                         r"|它|这个|那个|上述|这种|那种")
+_LONG_RE = re.compile(r"展开|详细|具体(说|讲|说明)|分步骤|逐步|对比|比较(一下|两者|区别)?|全面|逐一|举例|细说|多说")
+
+
+def rewrite_query(question, history):
+    """把依赖上下文的追问改写成可独立检索的查询：在问题后补上上一轮用户问题。"""
+    q = str(question or "").strip()
+    if not q or not history:
+        return q
+    last_user = ""
+    for m in reversed(history):
+        if isinstance(m, dict) and m.get("role") == "user" and str(m.get("content") or "").strip():
+            last_user = str(m["content"]).strip()
+            break
+    if not last_user:
+        return q
+    need = (bool(_FOLLOWUP_RE.search(q)) or bool(_PRONOUN_RE.search(q))
+            or (len(q) <= 8 and q.endswith(("呢", "呢？", "呢?"))))
+    if not need:
+        return q
+    return (q + " " + last_user[:80]).strip()
+
+
 def _prepare_history(history, max_turns=None, max_chars=None):
     """清洗多轮历史：只保留最近 max_turns 轮，截断单条长度并控制总字数，去掉旧引用编号。"""
     max_turns = HISTORY_TURNS if max_turns is None else max_turns
@@ -755,30 +1166,19 @@ def _prepare_history(history, max_turns=None, max_chars=None):
     return out
 
 
-def cmd_search(query, k=TOP_K):
+def cmd_search(query, k=None):
     t0 = time.time()
-    top = retrieve(query, k)
+    try:
+        top = retrieve(query, k)
+    except RuntimeError as e:
+        print(str(e))
+        return
     print("召回 %d 个片段（%.1fs）：" % (len(top), time.time() - t0))
     for i, c in enumerate(top, 1):
         print("\n[%d] %s | %s | 片段#%d" % (i, rel(c["path"]), c["heading"] or "正文", c["seq"]))
         print("    向量=%.3f 关键词=%.2f" % (c["vec_score"], c["kw_score"]))
         preview = c["text"][:120].replace("\n", " ")
         print("    " + preview + ("..." if len(c["text"]) > 120 else ""))
-
-
-SYSTEM_PROMPT = (
-    "你是一个本地资料检索助手。只能依据用户给出的【资料片段】回答，不得使用片段以外的知识。"
-    "每个结论后用 [编号] 标注来源，例如 [1][2]。如果片段里找不到答案，直接回答“资料库中没有找到相关内容”，不要编造。"
-    "回答简洁，使用中文。\n"
-    "输出要求（纯文本，不要 Markdown）：\n"
-    "1. 只输出普通文本，禁止使用任何 Markdown 记号：不要用 ** 加粗、* 或 - 做列表、# 做标题、` 代码、> 引用、| 做表格。\n"
-    "2. 第一句直接给结论，不要用“根据资料片段”这类开场白。\n"
-    "3. 需要分条时用「1、」「2、」「3、」开头，每条单独一行。\n"
-    "4. 引用编号 [n] 紧跟在对应结论句末，不要单独占一行，也不要重复标注。\n"
-    "5. 除用户要求展开外，整段回答控制在 120 字以内。"
-)
-if CONFIG.get("system_prompt"):
-    SYSTEM_PROMPT = str(CONFIG["system_prompt"])
 
 
 def strip_md(text):
@@ -817,12 +1217,15 @@ def tidy_answer(text):
     return out.strip()
 
 
-def build_messages(question, top):
+def build_messages(question, top, long_answer=False):
     parts = []
     for i, c in enumerate(top, 1):
         parts.append("[%d] 文件：%s｜章节：%s\n%s" % (i, rel(c["path"]), c["heading"] or "正文", c["text"]))
     user = "【资料片段】\n" + "\n\n".join(parts) + "\n\n【问题】" + question
-    return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
+    sys_prompt = SYSTEM_PROMPT
+    if long_answer:
+        sys_prompt += "\n6. 用户明确要求展开说明，可以放宽到 %d 字以内，按「1、」「2、」分条逐项说明。" % LONG_ANSWER_CHARS
+    return [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}]
 
 
 def _claim_tokens(text):
@@ -891,31 +1294,25 @@ def fix_citations(answer, top):
     return "".join(out), fixes
 
 
-AGENT_SYSTEM_PROMPT = (
-    "你是一个本地资料检索助手，可以调用工具。\n"
-    "规则：\n"
-    "1. 凡是涉及公司制度、流程、规定、资料内容的问题，必须先调用 search_docs 工具检索，再依据返回的片段回答，不要凭记忆直接回答。\n"
-    "2. 需要列文件清单时调用 list_files；涉及当前时间、员工信息等实时或业务数据时，调用名字以 mcp__ 开头的 MCP 工具。\n"
-    "3. 只能依据工具返回的内容回答，不得使用工具结果以外的知识。每个结论后用 [编号] 标注来源（编号用 search_docs 返回的编号），例如 [1][2]。\n"
-    "4. 工具结果里找不到答案时，直接回答“资料库中没有找到相关内容”，不要编造。\n"
-    "5. 输出纯文本，不要使用任何 Markdown 记号（不要 ** 加粗、* 或 - 列表、# 标题、` 代码、| 表格）；需要分条时用「1、」「2、」开头，每条单独一行。\n"
-    "6. 第一句直接给结论，不要用“根据资料片段”这类开场白；回答简洁，控制在 120 字以内。\n"
-    "7. 问候、闲聊类问题不需要调用工具，直接简短回答。\n"
-    "8. 结合上面的对话历史理解指代（如“那…呢”“刚才说的”）：问之前聊过什么、让你复述或改写上一轮回答时，直接根据历史回答，不要调用工具；需要检索时，把指代替换成历史里的具体对象再调用 search_docs。"
-)
-if CONFIG.get("agent_system_prompt"):
-    AGENT_SYSTEM_PROMPT = str(CONFIG["agent_system_prompt"])
-
 LOCAL_TOOLS = [
     {"type": "function", "function": {
         "name": "search_docs",
         "description": "在本地资料库中检索与问题相关的片段，返回带全局编号的片段（含文件名、章节）。凡是涉及资料内容的问题都必须先调用本工具。",
-        "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "检索问题或关键词"}},
-                       "required": ["query"]}}},
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "检索问题或关键词"},
+            "scope": {"type": "string", "description": "可选：只在该目录名或文件名包含此关键词的文档中检索（如“差旅”“运维”）"}},
+            "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "list_files",
         "description": "列出资料库里已索引的全部文件，按文件夹分组。",
         "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "read_file",
+        "description": "读取资料库中某个文件的正文（可按章节名筛选），用于检索片段不够完整、需要查看整篇或某章节原文时。",
+        "parameters": {"type": "object", "properties": {
+            "file": {"type": "string", "description": "文件名或相对路径（可用 list_files 查看）"},
+            "section": {"type": "string", "description": "可选：章节名关键词，只返回标题包含该词的章节"}},
+            "required": ["file"]}}},
 ]
 
 _CHITCHAT_RE = re.compile(r"^(你好|您好|hi|hello|嗨|哈喽|在吗|你是谁|谢谢|多谢)", re.I)
@@ -928,9 +1325,9 @@ def get_mcp():
     global _MCP
     if _MCP is None:
         try:
-            _MCP = mcp_client.MCPManager(os.path.join(HERE, "mcp_servers.json"))
+            _MCP = mcp_client.MCPManager(os.path.join(HERE, "mcp_servers.json"), timeout=MCP_TIMEOUT)
         except Exception as e:
-            _MCP = mcp_client.MCPManager(None)
+            _MCP = mcp_client.MCPManager(None, timeout=MCP_TIMEOUT)
             _MCP.errors.append(str(e))
     return _MCP
 
@@ -949,29 +1346,32 @@ def _refusal_hint(text):
     return ""
 
 
-def _fixed_answer(question, top):
+def _fixed_answer(question, top, long_answer=False):
     with _ollama_lock:
         unload_if_loaded(EMBED_MODEL)
-        r = post("/api/chat", {"model": CHAT_MODEL, "messages": build_messages(question, top), "stream": False,
-                               "think": False, "keep_alive": KEEP_ALIVE, "options": CHAT_OPTIONS})
+        r = post("/api/chat", {"model": CHAT_MODEL, "messages": build_messages(question, top, long_answer=long_answer),
+                               "stream": False, "think": False, "keep_alive": KEEP_ALIVE, "options": CHAT_OPTIONS})
     if "error" in r:
         raise RuntimeError(str(r["error"]))
     return ((r.get("message") or {}).get("content") or "").strip()
 
 
-def agent_stream(question, top_k=TOP_K, max_rounds=4, history=None):
+def agent_stream(question, top_k=None, max_rounds=4, history=None):
     """带工具调用（本地工具 + MCP 工具）的问答主循环，产出与网页 SSE 相同结构的事件字典：
     status / tool / tool_result / delta / reset / sources / final / done / error
     history: 可选的多轮历史 [{"role": "user"|"assistant", "content": ...}]，只保留最近几轮并计入上下文预算。"""
+    top_k = TOP_K if top_k is None else top_k
     t0 = time.time()
     hist = _prepare_history(history)
     hit = route_question(question)
     if hit:
         yield {"type": "status", "message": "目录/清单类问题：直接由索引库回答，不调用生成模型"}
         yield {"type": "final", "answer": hit[1], "fixes": 0, "elapsed": round(time.time() - t0, 1), "hint": ""}
+        audit("ask", question=question[:200], elapsed=round(time.time() - t0, 1), route=hit[0], tools=[])
         yield {"type": "done"}
         return
 
+    long_answer = bool(_LONG_RE.search(question))
     mcp = get_mcp()
     tools = LOCAL_TOOLS + mcp.tool_specs()
     sources, seen = [], {}
@@ -989,13 +1389,51 @@ def agent_stream(question, top_k=TOP_K, max_rounds=4, history=None):
     def exec_tool(name, args):
         if name == "search_docs":
             q = str((args or {}).get("query") or "").strip()
+            scope = str((args or {}).get("scope") or "").strip()
             if not q:
                 return "错误：query 不能为空", "参数缺失"
-            top = retrieve(q, top_k)
-            return add_sources(top), "召回 %d 个片段" % len(top)
+            q2 = rewrite_query(q, hist)
+            top = retrieve(q2, top_k, scope=scope or None)
+            if not top:
+                return "（没有在 scope=%s 限定的文档中找到相关片段，可去掉 scope 再试）" % scope, "召回 0 个片段"
+            note = "召回 %d 个片段" % len(top)
+            if q2 != q:
+                note += "（已结合上文补全查询）"
+            return add_sources(top), note
         if name == "list_files":
             info = db_info()
             return clip_text(list_text(info), TOOL_RESULT_CHARS), "列出 %d 个文件" % len(info["docs"])
+        if name == "read_file":
+            fname = str((args or {}).get("file") or "").strip()
+            section = str((args or {}).get("section") or "").strip()
+            if not fname:
+                return "错误：file 不能为空", "参数缺失"
+            info = db_info()
+            low = fname.lower().replace("/", "\\")
+            cands = [p for p in info["docs"]
+                     if os.path.basename(p).lower() == low or p.lower().replace("/", "\\").endswith(low)]
+            if not cands:
+                cands = [p for p in info["docs"] if low in p.lower().replace("/", "\\")]
+            if not cands:
+                return "错误：资料库中没有文件 %s（可先调用 list_files 查看文件名）" % fname, "未找到文件"
+            if len(cands) > 1:
+                return "匹配到多个文件，请用更完整的文件名重试：\n" + "\n".join("- " + rel(p) for p in cands[:10]), "匹配到多个文件"
+            path = cands[0]
+            text = read_text(path)
+            if text is None:
+                return "读取失败：%s" % (_parse_error or "无法解析"), "读取失败"
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            secs = split_sections(text)
+            if section:
+                secs = [(h, b) for h, b in secs if section.lower() in (h or "").lower()]
+                if not secs:
+                    return "文件 %s 中没有标题包含“%s”的章节" % (os.path.basename(path), section), "无匹配章节"
+            body = "\n\n".join("【%s】\n%s" % (h or "正文", b) for h, b in secs) or text
+            budget = max(200, min(TOOL_RESULT_CHARS, budget_left[0]))
+            clipped = clip_text(body, budget)
+            budget_left[0] -= min(len(body), budget)
+            return ("文件：%s（正文 %d 字）\n%s\n（read_file 的结果不参与 [n] 编号；引用请使用 search_docs 返回的编号）"
+                    % (rel(path), len(body), clipped)), "读取 %s（%d 字）" % (os.path.basename(path), len(body))
         if name.startswith("mcp__"):
             try:
                 text = mcp.call(name, args or {})
@@ -1006,8 +1444,12 @@ def agent_stream(question, top_k=TOP_K, max_rounds=4, history=None):
             return clipped, note
         return "未知工具：%s" % name, "未知工具"
 
-    messages = [{"role": "system", "content": AGENT_SYSTEM_PROMPT}] + hist + [{"role": "user", "content": question}]
-    used_tool, answer = False, ""
+    system_prompt = AGENT_SYSTEM_PROMPT
+    if long_answer:
+        system_prompt += ("\n9. 用户明确要求展开说明：可以放宽到 %d 字以内，按「1、」「2、」分条逐项说明，每条仍标注引用编号。"
+                          % LONG_ANSWER_CHARS)
+    messages = [{"role": "system", "content": system_prompt}] + hist + [{"role": "user", "content": question}]
+    used_tool, answer, used_tools = False, "", []
     for rnd in range(max_rounds):
         yield {"type": "status", "message": "正在理解问题…" if rnd == 0 else "正在根据工具结果整理回答…"}
         payload = {"model": CHAT_MODEL, "messages": _trim_history(messages), "stream": True, "think": False,
@@ -1017,26 +1459,29 @@ def agent_stream(question, top_k=TOP_K, max_rounds=4, history=None):
         content, calls = "", []
         with _ollama_lock:
             unload_if_loaded(EMBED_MODEL)   # 生成前释放向量模型，避免两个模型同时驻留显存
-            with _opener.open(req, timeout=900) as resp:
-                for raw in resp:
-                    raw = raw.decode("utf-8", "replace").strip()
-                    if not raw:
-                        continue
-                    try:
-                        obj = json.loads(raw)
-                    except Exception:
-                        continue
-                    if obj.get("error"):
-                        raise RuntimeError(str(obj["error"]))
-                    m = obj.get("message") or {}
-                    piece = m.get("content") or ""
-                    if piece:
-                        content += piece
-                        yield {"type": "delta", "text": piece}
-                    if m.get("tool_calls"):
-                        calls = m["tool_calls"]
-                    if obj.get("done"):
-                        break
+            try:
+                with _opener.open(req, timeout=900) as resp:
+                    for raw in resp:
+                        raw = raw.decode("utf-8", "replace").strip()
+                        if not raw:
+                            continue
+                        try:
+                            obj = json.loads(raw)
+                        except Exception:
+                            continue
+                        if obj.get("error"):
+                            raise RuntimeError(str(obj["error"]))
+                        m = obj.get("message") or {}
+                        piece = m.get("content") or ""
+                        if piece:
+                            content += piece
+                            yield {"type": "delta", "text": piece}
+                        if m.get("tool_calls"):
+                            calls = m["tool_calls"]
+                        if obj.get("done"):
+                            break
+            except urllib.error.URLError as e:
+                raise RuntimeError("无法连接 Ollama（%s）：请确认 Ollama 服务已启动。%s" % (OLLAMA, getattr(e, "reason", e)))
         if calls:
             used_tool = True
             if content:
@@ -1053,6 +1498,7 @@ def agent_stream(question, top_k=TOP_K, max_rounds=4, history=None):
                         args = json.loads(args)
                     except Exception:
                         args = {}
+                used_tools.append(name)
                 yield {"type": "tool", "name": name, "args": args}
                 try:
                     result, summary = exec_tool(name, args)
@@ -1069,23 +1515,30 @@ def agent_stream(question, top_k=TOP_K, max_rounds=4, history=None):
         yield {"type": "status", "message": "改用固定检索兜底…"}
         if answer:
             yield {"type": "reset"}
-        top = retrieve(question, top_k)
+        try:
+            top = retrieve(rewrite_query(question, hist), top_k)
+        except Exception as e:
+            yield {"type": "error", "message": str(e)}
+            return
         sources = top
-        answer = _fixed_answer(question, top)
+        answer = _fixed_answer(question, top, long_answer=long_answer)
     if not answer.strip():
         yield {"type": "error", "message": "模型没有返回内容"}
         return
 
     fixed, fixes = fix_citations(answer, sources)
     fixed = tidy_answer(fixed)
+    hint = _refusal_hint(fixed)
     if sources:
         yield {"type": "sources", "sources": _source_dicts(sources), "elapsed": round(time.time() - t0, 1)}
-    yield {"type": "final", "answer": fixed, "fixes": fixes, "elapsed": round(time.time() - t0, 1),
-           "hint": _refusal_hint(fixed)}
+    elapsed = round(time.time() - t0, 1)
+    yield {"type": "final", "answer": fixed, "fixes": fixes, "elapsed": elapsed, "hint": hint}
+    audit("ask", question=question[:200], elapsed=elapsed, tools=used_tools, fixes=fixes,
+          refused=bool(hint), sources=len(sources))
     yield {"type": "done"}
 
 
-def cmd_ask(question, k=TOP_K):
+def cmd_ask(question, k=None):
     for ev in agent_stream(question, top_k=k):
         t = ev["type"]
         if t == "status":
@@ -1115,10 +1568,10 @@ def main():
     p.add_argument("directory", nargs="?", default=os.path.join(HERE, "sample_docs"))
     p = sub.add_parser("ask", help="检索并回答")
     p.add_argument("question")
-    p.add_argument("-k", type=int, default=TOP_K)
+    p.add_argument("-k", type=int, default=None)
     p = sub.add_parser("search", help="只召回不生成")
     p.add_argument("question")
-    p.add_argument("-k", type=int, default=TOP_K)
+    p.add_argument("-k", type=int, default=None)
     sub.add_parser("list", help="列出已索引文件")
     args = ap.parse_args()
     if args.cmd == "index":

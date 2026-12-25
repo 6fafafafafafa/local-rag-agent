@@ -53,6 +53,30 @@
   #idxlog { max-width: 860px; margin: 10px auto 0; font-size: 12px; color: var(--muted); white-space: pre-wrap; display: none; border: 1px dashed var(--border); border-radius: 8px; padding: 8px 10px; max-height: 160px; overflow: auto; }
   .empty { color: var(--muted); text-align: center; margin-top: 12vh; }
   .empty b { color: var(--fg); }
+  .warnpill { color: var(--warn); }
+  .banner { padding: 8px 16px; font-size: 13px; border-bottom: 1px solid var(--border); background: var(--soft); color: var(--fg); }
+  .banner.err { color: #b91c1c; }
+  @media (prefers-color-scheme: dark) { .banner.err { color: #fca5a5; } }
+  #idxwrap { max-width: 860px; margin: 10px auto 0; }
+  .idxline { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); }
+  .idxbar { flex: 1; height: 8px; background: var(--border); border-radius: 4px; overflow: hidden; }
+  #idxfill { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+  #idxtext { white-space: nowrap; }
+  #btnCancel { padding: 2px 10px; font-size: 12px; }
+  .modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 50; }
+  .modalbox { width: min(680px, 94vw); max-height: 88vh; background: var(--card); border: 1px solid var(--border); border-radius: 12px; display: flex; flex-direction: column; box-shadow: 0 12px 40px rgba(0,0,0,.3); }
+  .modalhead, .modalfoot { display: flex; align-items: center; gap: 8px; padding: 12px 16px; }
+  .modalhead { border-bottom: 1px solid var(--border); }
+  .modalfoot { border-top: 1px solid var(--border); }
+  .modalbody { padding: 8px 16px 12px; overflow-y: auto; }
+  .setrow { display: flex; gap: 10px; align-items: flex-start; margin: 9px 0; }
+  .setrow label { width: 200px; flex: none; font-size: 13px; padding-top: 5px; }
+  .setrow .setctl { flex: 1; display: flex; flex-direction: column; gap: 2px; }
+  .setrow input[type=text], .setrow input[type=number], .setrow textarea { width: 100%; font: inherit; font-size: 13px; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px; }
+  .setrow textarea { min-height: 64px; resize: vertical; }
+  .setrow .hint { font-size: 12px; color: var(--muted); }
+  .setmsg { font-size: 12px; color: var(--muted); }
+  .setmsg.err { color: #b91c1c; }
 </style>
 </head>
 <body>
@@ -60,11 +84,15 @@
   <h1>本机资料检索</h1>
   <span class="pill" id="dirpill" title="当前索引目录">目录加载中…</span>
   <span class="pill" id="stat">加载中…</span>
+  <span class="pill warnpill" id="pendpill" style="display:none" title="资料文件有变化，点“重建索引”更新知识库"></span>
   <span class="spacer"></span>
+  <button id="btnNew" title="清空当前对话与多轮上下文">新对话</button>
   <button id="btnDir" title="更换要检索的文件夹">更换目录</button>
   <button id="btnIndex" title="对当前索引目录做增量索引">重建索引</button>
   <button id="btnExport" title="把本次对话记录导出为 txt 文件">导出记录</button>
+  <button id="btnSettings" title="修改模型与检索参数（保存后立即生效）">设置</button>
 </header>
+<div id="banner" class="banner" style="display:none"></div>
 <main>
   <div id="chat">
     <div class="empty" id="empty">
@@ -81,8 +109,22 @@
     <label><input type="checkbox" id="onlySearch"> 只检索不生成（一次性：发送后自动取消勾选）</label>
     <span id="hint"></span>
   </div>
+  <div id="idxwrap" style="display:none">
+    <div class="idxline">
+      <div class="idxbar"><div id="idxfill"></div></div>
+      <span id="idxtext"></span>
+      <button id="btnCancel" style="display:none">取消</button>
+    </div>
+  </div>
   <div id="idxlog"></div>
 </footer>
+<div id="modal" class="modal" style="display:none">
+  <div class="modalbox">
+    <div class="modalhead"><b>设置</b><span class="spacer"></span><button id="btnCloseSet">关闭</button></div>
+    <div class="modalbody" id="setform"></div>
+    <div class="modalfoot"><span id="setmsg" class="setmsg"></span><span class="spacer"></span><button id="btnResetSet">恢复默认</button><button class="primary" id="btnSaveSet">保存并生效</button></div>
+  </div>
+</div>
 <script>
 const $ = (id) => document.getElementById(id);
 const chat = $('chat'), q = $('q'), sendBtn = $('send');
@@ -105,14 +147,63 @@ async function getStatus() {
   if (!r.ok) throw new Error('HTTP ' + r.status);
   return await r.json();
 }
-async function runIndex(dir) {
-  const r = await fetch('/api/index', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(dir ? { dir: dir } : {})
-  });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  return await r.json();
+/* ---------- 后台索引任务：启动 / 轮询进度 / 取消 ---------- */
+let idxTimer = null;
+function renderJob(j) {
+  const wrap = $('idxwrap'), fill = $('idxfill'), text = $('idxtext'), cancel = $('btnCancel'), log = $('idxlog');
+  if (!j || (j.stage === 'idle' && !j.running)) { wrap.style.display = 'none'; return; }
+  wrap.style.display = 'block';
+  let pct = 0;
+  if (j.total > 0) pct = Math.max(0, Math.min(100, Math.round(j.done / j.total * 100)));
+  if (j.stage === 'done') pct = 100;
+  fill.style.width = pct + '%';
+  text.textContent = (j.message || '') + (j.running && j.total ? '  ' + pct + '%' : '');
+  cancel.style.display = j.running ? '' : 'none';
+  if (j.log) { log.style.display = 'block'; log.textContent = j.log; log.scrollTop = log.scrollHeight; }
+}
+async function pollJob() {
+  try {
+    const r = await fetch('/api/index/status', { cache: 'no-store' });
+    const j = await r.json();
+    renderJob(j);
+    if (j.running) { idxTimer = setTimeout(pollJob, 700); return; }
+    idxTimer = null;
+    $('btnDir').disabled = false;
+    $('btnIndex').disabled = false;
+    if (j.cancelled) showHint('已取消索引（知识库未改动）', 5000);
+    else if (j.error) showHint('索引失败：' + j.error, 9000);
+    await loadStatus();
+  } catch (e) {
+    idxTimer = setTimeout(pollJob, 1500);
+  }
+}
+async function startIndex(dir) {
+  const log = $('idxlog');
+  $('btnIndex').disabled = true;
+  $('btnDir').disabled = true;
+  log.style.display = 'block';
+  log.textContent = dir ? ('正在索引 ' + dir + ' …') : '正在重建索引（增量更新，先加载 embedding 模型约 10 秒）…';
+  try {
+    const r = await fetch('/api/index', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(dir ? { dir: dir } : {})
+    });
+    const j = await r.json();
+    if (!j.ok) {
+      showHint(j.error || '无法启动索引任务', 6000);
+      $('btnIndex').disabled = false;
+      $('btnDir').disabled = false;
+      if (j.job) renderJob(j.job);
+      return;
+    }
+    renderJob(j.job);
+    if (idxTimer) clearTimeout(idxTimer);
+    idxTimer = setTimeout(pollJob, 400);
+  } catch (e) {
+    log.textContent = '失败：' + e.message;
+    $('btnIndex').disabled = false;
+    $('btnDir').disabled = false;
+  }
 }
 async function runAsk(question, mode, onEvent, history) {
   const res = await fetch('/api/ask', {
@@ -182,6 +273,13 @@ async function openDoc(path) {
 }
 
 /* ---------- 界面 ---------- */
+function setBanner(kind, text) {
+  const b = $('banner');
+  if (!text) { b.style.display = 'none'; b.textContent = ''; return; }
+  b.style.display = 'block';
+  b.className = 'banner' + (kind === 'err' ? ' err' : '');
+  b.textContent = text;
+}
 async function loadStatus(retry) {
   retry = (retry === undefined) ? 0 : retry;
   try {
@@ -202,6 +300,36 @@ async function loadStatus(retry) {
       $('stat').title = '已加载 MCP 服务：' + ((s.mcp.servers || []).join('、') || '无') +
         '（MCP 工具 ' + mt.length + ' 个' + (mt.length ? '：' + mt.join('、') : '') + '）' +
         ((s.mcp.errors || []).length ? ' ｜ 错误：' + s.mcp.errors.join('；') : '');
+    }
+    // Ollama 状态提示
+    if (s.ollama) {
+      if (!s.ollama.ok) {
+        setBanner('err', '未检测到 Ollama 服务（' + (s.ollama.url || 'http://localhost:11434') + '）。请先启动 Ollama（任务栏 Ollama 图标或命令行 ollama serve），再刷新本页。');
+      } else if ((s.ollama.missing || []).length) {
+        setBanner('warn', '缺少模型：' + s.ollama.missing.join('、') + '。请在命令行执行 ollama pull 模型名 拉取后重试。');
+      } else {
+        setBanner('', '');
+      }
+    }
+    // 资料文件变化提示
+    const p = s.pending || {};
+    if (p.total > 0) {
+      const parts = [];
+      if (p.added) parts.push('新增 ' + p.added);
+      if (p.modified) parts.push('修改 ' + p.modified);
+      if (p.removed) parts.push('删除 ' + p.removed);
+      $('pendpill').textContent = '有 ' + p.total + ' 个文件变化（' + parts.join('、') + '）';
+      $('pendpill').title = '磁盘上的资料与知识库不一致，点“重建索引”做增量更新';
+      $('pendpill').style.display = '';
+    } else {
+      $('pendpill').style.display = 'none';
+    }
+    // 如果后台正在索引，恢复进度显示
+    if (s.index_job && s.index_job.running) {
+      renderJob(s.index_job);
+      $('btnIndex').disabled = true;
+      $('btnDir').disabled = true;
+      if (!idxTimer) idxTimer = setTimeout(pollJob, 500);
     }
   } catch (e) {
     if (retry > 0) {
@@ -342,35 +470,28 @@ q.addEventListener('input', () => {
   q.style.height = 'auto';
   q.style.height = Math.min(q.scrollHeight, 140) + 'px';
 });
-$('btnDir').onclick = async () => {
+$('btnDir').onclick = () => {
   const dir = prompt('输入要索引的文件夹路径（多个目录用分号 ; 分隔；索引会切换为这些目录，不在其中的旧文件会被移出知识库）：', curDir || 'D:\\dataindex');
   if (!dir) return;
-  const btn = $('btnDir'), log = $('idxlog');
-  btn.disabled = true;
-  log.style.display = 'block';
-  log.textContent = '正在索引 ' + dir + ' …';
-  try {
-    const j = await runIndex(dir);
-    log.textContent = j.log || (j.ok ? '完成' : '失败');
-    await loadStatus();
-  } catch (e) {
-    log.textContent = '失败：' + e.message;
-  }
-  btn.disabled = false;
+  startIndex(dir.trim());
 };
-$('btnIndex').onclick = async () => {
-  const btn = $('btnIndex'), log = $('idxlog');
-  btn.disabled = true;
-  log.style.display = 'block';
-  log.textContent = '正在重建索引（会先加载 embedding 模型，约 10 秒）…';
+$('btnIndex').onclick = () => { startIndex(''); };
+$('btnCancel').onclick = async () => {
   try {
-    const j = await runIndex('');
-    log.textContent = j.log || (j.ok ? '完成' : '失败');
-    await loadStatus();
-  } catch (e) {
-    log.textContent = '失败：' + e.message;
-  }
-  btn.disabled = false;
+    const r = await fetch('/api/index/cancel', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+    const j = await r.json();
+    showHint(j.ok ? '正在取消，等待当前批次结束…' : (j.error || '取消失败'), 4000);
+  } catch (e) { showHint('取消失败：' + e.message, 4000); }
+};
+$('btnNew').onclick = () => {
+  if (busy) { showHint('正在回答中，稍后再试', 3000); return; }
+  chatHistory = [];
+  sessionLog.length = 0;
+  chat.innerHTML = '<div class="empty" id="empty"><b>问点什么吧</b><br>回答只依据本地文件夹里的资料（或调用工具），并标出片段来源。</div>';
+  showHint('已开始新对话', 2500);
+  q.focus();
 };
 $('btnExport').onclick = async () => {
   if (!sessionLog.length) { showHint('还没有可导出的对话', 4000); return; }
@@ -388,6 +509,123 @@ $('btnExport').onclick = async () => {
     if (j.ok) showHint('已导出到：' + j.path, 10000);
     else showHint('导出失败：' + (j.error || '未知错误'), 8000);
   } catch (e) { showHint('导出失败：' + e.message, 8000); }
+};
+
+/* ---------- 设置面板（config.json 热更新） ---------- */
+const SET_FIELDS = [
+  { k: 'chat_model', label: '生成模型', type: 'text', hint: 'Ollama 模型名，如 qwen3.5:4b' },
+  { k: 'embed_model', label: '向量模型', type: 'text', hint: '如 bge-m3；更换后需删除 rag.db 重新索引' },
+  { k: 'top_k', label: '召回片段数', type: 'int', hint: '1~20，默认 5' },
+  { k: 'chunk_size', label: '分块字数', type: 'int', hint: '100~2000；改后需删除 rag.db 重新索引' },
+  { k: 'chunk_overlap', label: '分块重叠字数', type: 'int', hint: '需小于分块字数；改后需重新索引' },
+  { k: 'num_ctx', label: '上下文长度 num_ctx', type: 'int', hint: '1024~32768，越大越占显存' },
+  { k: 'num_predict', label: '最大输出 num_predict', type: 'int', hint: '64~4096' },
+  { k: 'temperature', label: '温度 temperature', type: 'float', hint: '0~1.5' },
+  { k: 'keep_alive', label: '模型驻留时间', type: 'text', hint: '如 10m / 5m / 30s / 0（0 表示用完立即卸载）' },
+  { k: 'search_budget_chars', label: '检索片段总字数预算', type: 'int', hint: '一次问答里 search_docs 返回内容的总上限' },
+  { k: 'tool_result_chars', label: '单条工具结果上限', type: 'int', hint: '超出会被截断' },
+  { k: 'history_turns', label: '多轮保留轮数', type: 'int', hint: '0 表示不保留对话历史' },
+  { k: 'history_budget_chars', label: '历史总字数上限', type: 'int' },
+  { k: 'long_answer_chars', label: '展开回答字数上限', type: 'int', hint: '用户要求“展开/详细/分步骤”时放宽到该字数' },
+  { k: 'mcp_timeout', label: 'MCP 调用超时（秒）', type: 'int', hint: '5~300' },
+  { k: 'audit_log', label: '写入审计日志', type: 'bool', hint: '记录到 logs/audit.log（提问、工具调用、索引）' },
+  { k: 'default_dir', label: '默认资料目录', type: 'text', hint: '多个目录用分号 ; 分隔' },
+  { k: 'system_prompt', label: '自定义系统提示词', type: 'textarea', hint: '留空使用内置规则' },
+  { k: 'agent_system_prompt', label: '自定义 Agent 提示词', type: 'textarea', hint: '留空使用内置规则' },
+];
+let setDefaults = {};
+
+function buildSettings(cfg) {
+  const box = $('setform');
+  box.innerHTML = '';
+  SET_FIELDS.forEach(f => {
+    const row = document.createElement('div');
+    row.className = 'setrow';
+    const lab = document.createElement('label');
+    lab.textContent = f.label;
+    const ctl = document.createElement('div');
+    ctl.className = 'setctl';
+    let input;
+    if (f.type === 'textarea') {
+      input = document.createElement('textarea');
+      input.value = cfg[f.k] || '';
+    } else if (f.type === 'bool') {
+      input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = !!cfg[f.k];
+    } else {
+      input = document.createElement('input');
+      input.type = (f.type === 'int' || f.type === 'float') ? 'number' : 'text';
+      if (f.type === 'float') input.step = '0.05';
+      input.value = (cfg[f.k] === undefined || cfg[f.k] === null) ? '' : cfg[f.k];
+    }
+    input.id = 'set_' + f.k;
+    ctl.appendChild(input);
+    if (f.hint) {
+      const h = document.createElement('div');
+      h.className = 'hint';
+      h.textContent = f.hint;
+      ctl.appendChild(h);
+    }
+    row.appendChild(lab);
+    row.appendChild(ctl);
+    box.appendChild(row);
+  });
+}
+function setMsg(text, isErr) {
+  const m = $('setmsg');
+  m.textContent = text || '';
+  m.className = 'setmsg' + (isErr ? ' err' : '');
+}
+async function openSettings() {
+  try {
+    const r = await fetch('/api/config', { cache: 'no-store' });
+    const j = await r.json();
+    setDefaults = j.defaults || {};
+    buildSettings(j.config || {});
+    setMsg('配置文件：' + (j.config_path || 'config.json'), false);
+    $('modal').style.display = 'flex';
+  } catch (e) {
+    showHint('读取配置失败：' + e.message, 6000);
+  }
+}
+$('btnSettings').onclick = openSettings;
+$('btnCloseSet').onclick = () => { $('modal').style.display = 'none'; };
+$('modal').addEventListener('click', (e) => { if (e.target === $('modal')) $('modal').style.display = 'none'; });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && $('modal').style.display !== 'none') $('modal').style.display = 'none';
+});
+$('btnResetSet').onclick = () => {
+  buildSettings(setDefaults);
+  setMsg('已填入默认值，点“保存并生效”才会写入', false);
+};
+$('btnSaveSet').onclick = async () => {
+  const patch = {};
+  SET_FIELDS.forEach(f => {
+    const el = $('set_' + f.k);
+    if (!el) return;
+    if (f.type === 'bool') patch[f.k] = !!el.checked;
+    else if (f.type === 'int') { if (el.value !== '') patch[f.k] = parseInt(el.value, 10); }
+    else if (f.type === 'float') { if (el.value !== '') patch[f.k] = parseFloat(el.value); }
+    else patch[f.k] = el.value;
+  });
+  try {
+    const r = await fetch('/api/config', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ patch: patch })
+    });
+    const j = await r.json();
+    if (j.ok) {
+      setMsg('已保存并生效', false);
+      showHint('设置已保存并立即生效', 4000);
+      await loadStatus();
+      setTimeout(() => { $('modal').style.display = 'none'; }, 700);
+    } else {
+      setMsg('保存失败：' + (j.error || '未知错误'), true);
+    }
+  } catch (e) {
+    setMsg('保存失败：' + e.message, true);
+  }
 };
 
 loadStatus(10);

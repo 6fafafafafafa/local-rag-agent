@@ -63,17 +63,25 @@ def status():
     return {"docs": len(info["docs"]), "chunks": info["chunks"], "files": [rag.rel(p) for p in info["docs"]],
             "dir": info["dir"], "dirs": info.get("dirs") or [], "indexed_at": info["indexed_at"], "db": rag.DB_PATH,
             "model": rag.CHAT_MODEL, "embed": rag.EMBED_MODEL,
+            "ollama": rag.ollama_status(),
+            "pending": rag.pending_changes(info),
+            "index_job": job_snapshot(),
             "mcp": {"servers": [s.name for s in mcp.servers],
                     "tools": [t["function"]["name"] for t in mcp.tool_specs()],
                     "errors": mcp.errors}}
 
 
 def do_index(directory):
+    """同步索引（命令行/自检用）。界面用的是后台任务 start_index_job。"""
     buf = io.StringIO()
     ok = True
     try:
-        with contextlib.redirect_stdout(buf):
-            rag.cmd_index(directory)
+        res = rag.index_dir(directory, log=lambda m: buf.write(str(m) + "\n"))
+        if res.get("error"):
+            buf.write("\n" + res["error"] + "\n")
+            ok = False
+        elif res.get("cancelled"):
+            ok = False
     except SystemExit as e:
         buf.write("\n" + str(e))
         ok = False
@@ -81,6 +89,90 @@ def do_index(directory):
         buf.write("\n%s: %s" % (type(e).__name__, e))
         ok = False
     return {"ok": ok, "log": buf.getvalue().strip()}
+
+
+# ---------- 后台索引任务（带进度与取消） ----------
+
+_INDEX_LOCK = threading.Lock()
+_INDEX_CANCEL = threading.Event()
+_INDEX_JOB = {"running": False, "stage": "idle", "done": 0, "total": 0, "message": "", "log": "",
+              "started": 0, "finished": 0, "error": "", "cancelled": False, "result": None}
+_JOB_KEYS = ("running", "stage", "done", "total", "message", "log", "started", "finished", "error", "cancelled", "result")
+
+
+def job_snapshot():
+    with _INDEX_LOCK:
+        return {k: _INDEX_JOB[k] for k in _JOB_KEYS}
+
+
+def start_index_job(directory):
+    with _INDEX_LOCK:
+        if _INDEX_JOB["running"]:
+            return {"ok": False, "error": "已有索引任务正在运行", "job": job_snapshot()}
+        _INDEX_CANCEL.clear()
+        _INDEX_JOB.update(running=True, stage="start", done=0, total=0, message="准备中…", log="",
+                          started=time.time(), finished=0, error="", cancelled=False, result=None)
+    threading.Thread(target=_run_index_job, args=(directory,), daemon=True, name="index-job").start()
+    return {"ok": True, "started": True, "job": job_snapshot()}
+
+
+def _run_index_job(directory):
+    global DEFAULT_DIR
+    logs = []
+
+    def log(msg):
+        logs.append(str(msg))
+        with _INDEX_LOCK:
+            _INDEX_JOB["log"] = "\n".join(logs[-300:])
+
+    def progress(stage, done, total, message):
+        with _INDEX_LOCK:
+            _INDEX_JOB.update(stage=stage, done=done, total=total, message=message)
+
+    t0 = time.time()
+    try:
+        res = rag.index_dir(directory, progress=progress, cancel=_INDEX_CANCEL, log=log)
+    except Exception as e:
+        res = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+        log(res["error"])
+    with _INDEX_LOCK:
+        if res.get("ok") and directory:
+            DEFAULT_DIR = directory
+        if res.get("cancelled"):
+            stage, msg = "cancelled", "已取消（知识库未改动）"
+        elif res.get("ok"):
+            stage, msg = "done", "完成：%d 个文件 / %d 个片段" % (res.get("files", 0), res.get("chunks", 0))
+        else:
+            stage, msg = "error", "失败：" + (res.get("error") or "未知错误")
+        _INDEX_JOB.update(running=False, finished=time.time(), stage=stage, message=msg,
+                          error=res.get("error") or "", cancelled=bool(res.get("cancelled")),
+                          result=res, log="\n".join(logs[-300:]))
+    rag.audit("index", dir=str(directory)[:200], ok=bool(res.get("ok")), cancelled=bool(res.get("cancelled")),
+              added=res.get("added", 0), removed=res.get("removed", 0), elapsed=round(time.time() - t0, 1),
+              error=res.get("error", ""))
+
+
+def cancel_index_job():
+    with _INDEX_LOCK:
+        if not _INDEX_JOB["running"]:
+            return {"ok": False, "error": "当前没有索引任务"}
+        _INDEX_CANCEL.set()
+    return {"ok": True}
+
+
+def config_public():
+    return {"config": dict(rag.CONFIG), "defaults": dict(rag.DEFAULT_CONFIG),
+            "config_path": rag.CONFIG_PATH, "db_path": rag.DB_PATH}
+
+
+def update_config(patch):
+    global DEFAULT_DIR
+    ok, res = rag.update_config(patch)
+    if not ok:
+        return {"ok": False, "error": res}
+    if res.get("default_dir"):
+        DEFAULT_DIR = str(res["default_dir"])
+    return {"ok": True, "config": dict(rag.CONFIG)}
 
 
 def open_document(path):
@@ -160,6 +252,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 _access("status fail %s" % e)
                 self._json(500, {"error": str(e)})
+        elif path == "/api/config":
+            self._json(200, config_public())
+        elif path == "/api/index/status":
+            self._json(200, job_snapshot())
         else:
             self._json(404, {"error": "not found"})
 
@@ -173,10 +269,12 @@ class Handler(BaseHTTPRequestHandler):
             body = {}
         if path == "/api/index":
             directory = (body.get("dir") or DEFAULT_DIR).strip()
-            res = do_index(directory)
-            if res.get("ok"):
-                DEFAULT_DIR = directory
-            self._json(200, res)
+            self._json(200, start_index_job(directory))
+        elif path == "/api/index/cancel":
+            self._json(200, cancel_index_job())
+        elif path == "/api/config":
+            patch = body.get("patch") if isinstance(body.get("patch"), dict) else body
+            self._json(200, update_config(patch))
         elif path == "/api/open":
             self._json(200, open_document(body.get("path")))
         elif path == "/api/export":
@@ -210,6 +308,8 @@ class Handler(BaseHTTPRequestHandler):
                 t0 = time.time()
                 top = rag.retrieve(question)
                 sse({"type": "sources", "sources": rag._source_dicts(top), "elapsed": round(time.time() - t0, 1)})
+                rag.audit("ask", question=question[:200], mode="search", elapsed=round(time.time() - t0, 1),
+                          tools=[], sources=len(top))
                 sse({"type": "done"})
                 return
             for ev in rag.agent_stream(question, history=history):

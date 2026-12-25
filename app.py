@@ -89,6 +89,14 @@ def selftest():
         with op.open("http://127.0.0.1:%d/api/status" % port, timeout=15) as r:
             st = json.loads(r.read().decode("utf-8"))
         log("http_status:", st.get("docs"), st.get("chunks"), st.get("dir"))
+        log("ollama:", st.get("ollama", {}).get("ok"), "missing:", st.get("ollama", {}).get("missing"))
+        log("pending_changes:", st.get("pending", {}).get("total"))
+        with op.open("http://127.0.0.1:%d/api/config" % port, timeout=15) as r:
+            cg = json.loads(r.read().decode("utf-8"))
+        log("config_api:", "config" in cg, "keys:", len(cg.get("config", {})))
+        with op.open("http://127.0.0.1:%d/api/index/status" % port, timeout=15) as r:
+            jb = json.loads(r.read().decode("utf-8"))
+        log("index_job_api:", jb.get("stage"), "running:", jb.get("running"))
         srv.shutdown()
         m = rag.get_mcp()
         log("mcp_servers:", [s.name for s in m.servers], "errors:", m.errors)

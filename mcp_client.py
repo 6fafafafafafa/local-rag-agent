@@ -18,7 +18,7 @@ BUILTIN_SERVERS = ("demo", "weather")   # 打包在 mcp_runner.exe 里的内置 
 
 
 class MCPServer:
-    def __init__(self, name, command, args=None, env=None, cwd=None, timeout=60):
+    def __init__(self, name, command, args=None, env=None, cwd=None, timeout=30):
         self.name = name
         self.command = command
         self.args = args or []
@@ -30,6 +30,18 @@ class MCPServer:
         self._q = queue.Queue()
         self._id = 0
         self._lock = threading.Lock()
+
+    def alive(self):
+        return bool(self.proc and self.proc.poll() is None)
+
+    def restart(self):
+        """重启服务进程（进程异常退出或调用超时后恢复用）。"""
+        try:
+            self.stop()
+        except Exception:
+            pass
+        self._q = queue.Queue()
+        return self.start()
 
     def start(self):
         env = os.environ.copy()
@@ -98,7 +110,22 @@ class MCPServer:
         raise TimeoutError("MCP 请求超时: %s" % method)
 
     def call_tool(self, tool_name, arguments):
-        return self.request("tools/call", {"name": tool_name, "arguments": arguments or {}}, timeout=120)
+        """调用 MCP 工具：单次超时 30 秒；超时或进程退出时自动重启服务并重试一次。"""
+        last = None
+        for attempt in range(2):
+            try:
+                if not self.alive():
+                    self.restart()
+                return self.request("tools/call", {"name": tool_name, "arguments": arguments or {}}, timeout=self.timeout)
+            except (TimeoutError, BrokenPipeError, OSError) as e:
+                last = e
+                if attempt == 0:
+                    try:
+                        self.restart()
+                    except Exception as e2:
+                        last = e2
+                        break
+        raise last if last else RuntimeError("MCP 调用失败")
 
     def stop(self):
         p = self.proc
@@ -142,9 +169,10 @@ def _flatten_result(res):
 
 
 class MCPManager:
-    def __init__(self, config_path):
+    def __init__(self, config_path, timeout=30):
         self.servers = []
         self.errors = []
+        self.timeout = timeout
         if not config_path or not os.path.exists(config_path):
             return
         try:
@@ -198,7 +226,7 @@ class MCPManager:
                     if cwd and not os.path.isabs(cwd):
                         cwd = os.path.join(HERE, cwd)
                     cwd = cwd or HERE
-                srv = MCPServer(name, command, args, item.get("env"), cwd)
+                srv = MCPServer(name, command, args, item.get("env"), cwd, timeout=self.timeout)
                 srv.start()
                 self.servers.append(srv)
             except Exception as e:
@@ -225,7 +253,12 @@ class MCPManager:
         srv_name, tool = parts[1], "__".join(parts[2:])
         for srv in self.servers:
             if srv.name == srv_name:
-                return _flatten_result(srv.call_tool(tool, arguments))
+                try:
+                    return _flatten_result(srv.call_tool(tool, arguments))
+                except (TimeoutError, BrokenPipeError, OSError):
+                    if not srv.alive():
+                        srv.restart()
+                    return _flatten_result(srv.call_tool(tool, arguments))
         raise KeyError("MCP 服务未运行: %s" % srv_name)
 
     def stop_all(self):

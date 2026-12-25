@@ -1,0 +1,299 @@
+# -*- coding: utf-8 -*-
+"""离线单元测试（不依赖 Ollama）：python -m unittest discover -s tests -v
+
+覆盖：配置校验与热更新、解析（txt/GBK/csv/html）、切块与章节、检索结果预算裁剪、
+历史清洗与查询改写、引用修正、路由、增量索引与取消、MCP 结果扁平化等。
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+_TMP = tempfile.mkdtemp(prefix="rag_unit_")
+os.environ["RAG_DB"] = os.path.join(_TMP, "unit.db")
+os.environ["RAG_CONFIG"] = os.path.join(_TMP, "config.json")
+with open(os.environ["RAG_CONFIG"], "w", encoding="utf-8") as _f:
+    json.dump({}, _f)
+
+import rag  # noqa: E402
+import mcp_client  # noqa: E402
+
+
+def _fake_embed(texts, keep_alive="10m", evict_chat=False, progress=None, cancel=None):
+    if cancel is not None and cancel.is_set():
+        raise rag.IndexCancelled()
+    out = []
+    for t in texts:
+        n = float(len(t) % 7 + 1)
+        out.append([n, 1.0, 0.5, 0.25])
+    if progress:
+        progress(len(texts), len(texts))
+    return out
+
+
+class ConfigTest(unittest.TestCase):
+    def test_validate_and_update(self):
+        ok, err = rag.validate_config({"top_k": "8", "temperature": "0.5", "chunk_overlap": 80, "chunk_size": 500})
+        self.assertEqual(err, [])
+        self.assertEqual(ok["top_k"], 8)
+        self.assertAlmostEqual(ok["temperature"], 0.5)
+        _, err = rag.validate_config({"top_k": 0})
+        self.assertTrue(any("top_k" in e for e in err))
+        _, err = rag.validate_config({"chunk_overlap": 600, "chunk_size": 500})
+        self.assertTrue(any("chunk_overlap" in e for e in err))
+        _, err = rag.validate_config({"keep_alive": "abc"})
+        self.assertTrue(any("keep_alive" in e for e in err))
+        old = rag.TOP_K
+        ok, res = rag.update_config({"top_k": 7, "audit_log": False})
+        self.assertTrue(ok)
+        self.assertEqual(rag.TOP_K, 7)
+        self.assertFalse(rag.AUDIT_LOG)
+        ok, err = rag.update_config({"unknown_key": 1})
+        self.assertFalse(ok)
+        self.assertIn("未知配置项", err)
+        ok, _ = rag.update_config({"top_k": old, "audit_log": True})
+        self.assertTrue(ok)
+        with open(rag.CONFIG_PATH, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["top_k"], old)
+        self.assertIn("long_answer_chars", saved)
+
+    def test_prompt_override(self):
+        ok, _ = rag.update_config({"system_prompt": "自定义提示词"})
+        self.assertTrue(ok)
+        self.assertEqual(rag.SYSTEM_PROMPT, "自定义提示词")
+        ok, _ = rag.update_config({"system_prompt": ""})
+        self.assertTrue(ok)
+        self.assertEqual(rag.SYSTEM_PROMPT, rag.BUILTIN_SYSTEM_PROMPT)
+
+
+class ParseTest(unittest.TestCase):
+    def test_parse_dirs(self):
+        self.assertEqual(rag.parse_dirs(r"D:\a; E:\b；F:\c"), [os.path.abspath(r"D:\a"), os.path.abspath(r"E:\b"), os.path.abspath(r"F:\c")])
+        self.assertEqual(rag.parse_dirs(["x"]), [os.path.abspath("x")])
+        self.assertEqual(rag.parse_dirs("  "), [])
+
+    def test_read_text_formats(self):
+        d = tempfile.mkdtemp(dir=_TMP)
+        p = os.path.join(d, "gbk.txt")
+        with open(p, "wb") as f:
+            f.write("中文 GBK 内容：试用期三个月".encode("gbk"))
+        self.assertIn("试用期三个月", rag.read_text(p))
+        p = os.path.join(d, "bom.md")
+        with open(p, "wb") as f:
+            f.write(b"\xef\xbb\xbf" + "# 标题\n正文".encode("utf-8"))
+        self.assertTrue(rag.read_text(p).startswith("# 标题"))
+        p = os.path.join(d, "a.html")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("<html><head><style>x{}</style><script>bad()</script></head><body><h1>通知</h1><p>放假 7 天</p></body></html>")
+        t = rag.read_text(p)
+        self.assertIn("通知", t)
+        self.assertIn("放假 7 天", t)
+        self.assertNotIn("bad()", t)
+        p = os.path.join(d, "a.csv")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("a,b\n1,2\n")
+        self.assertIn("1,2", rag.read_text(p))
+
+    def test_sections_and_chunks(self):
+        text = "# 总则\n\n## 范围\n\n第一段。\n\n## 标准\n\n第二段。"
+        secs = rag.split_sections(text)
+        self.assertEqual([h for h, _ in secs], ["总则 > 范围", "总则 > 标准"])
+        long_para = "句子一。句子二。句子三。句子四。"
+        chunks = rag.chunk_body(long_para, size=10, overlap=3)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(c) <= 20 for c in chunks))
+
+
+class BudgetTest(unittest.TestCase):
+    def test_clip_text(self):
+        self.assertEqual(rag.clip_text("abc", 10), "abc")
+        out = rag.clip_text("字" * 100, 20)
+        self.assertIn("已截断", out)
+        self.assertLess(len(out), 100)
+
+    def test_format_sources_budget(self):
+        chunks = [{"path": "/x/f%d.md" % i, "seq": i, "heading": "章节", "text": "内容" * 100} for i in range(8)]
+        sources, seen = [], {}
+        out = rag.format_sources(chunks, sources, seen, budget=600)
+        self.assertLessEqual(len(out), 680)  # 预算 600 + 尾部说明
+        self.assertLessEqual(len(sources), 8)
+        self.assertIn("受上下文预算限制", out)
+        # 同一片段重复出现时复用编号
+        out2 = rag.format_sources(chunks[:1], sources, seen, budget=600)
+        self.assertIn("[1]", out2)
+
+    def test_trim_history(self):
+        msgs = [{"role": "user", "content": "q"}] + [
+            {"role": "tool", "content": "长" * 800, "tool_name": "t%d" % i} for i in range(3)]
+        out = rag._trim_history(msgs, keep_recent=2, old_limit=100)
+        self.assertIn("已压缩", out[1]["content"])
+        self.assertEqual(len(out[2]["content"]), 800)
+        self.assertEqual(len(msgs[1]["content"]), 800)  # 原列表未被修改
+
+    def test_prepare_history(self):
+        hist = [
+            {"role": "user", "content": "问1" * 150},
+            {"role": "assistant", "content": "答1[1][2]" + "x" * 400},
+            {"role": "user", "content": "问2"},
+            {"role": "assistant", "content": "答2 [3]"},
+            {"role": "user", "content": "问3"},
+            {"role": "assistant", "content": "答3"},
+        ]
+        out = rag._prepare_history(hist, max_turns=2, max_chars=900)
+        self.assertLessEqual(len(out), 4)
+        self.assertEqual(out[0]["role"], "user")
+        for m in out:
+            if m["role"] == "assistant":
+                self.assertNotIn("[3]", m["content"])
+        self.assertEqual(rag._prepare_history(None), [])
+        self.assertEqual(rag._prepare_history(hist, max_turns=0), [])
+
+    def test_rewrite_query(self):
+        hist = [{"role": "user", "content": "新员工试用期是几个月？"}, {"role": "assistant", "content": "3 个月"}]
+        self.assertIn("新员工试用期", rag.rewrite_query("那需要上哪些必修课？", hist))
+        self.assertEqual(rag.rewrite_query("住宿标准是多少？", hist), "住宿标准是多少？")
+        self.assertEqual(rag.rewrite_query("那呢？", []), "那呢？")
+
+
+class AnswerTest(unittest.TestCase):
+    def test_strip_md_and_tidy(self):
+        raw = "## 标题\n**重点** 内容\n- 项目一\n1. 第一\n[1]\n> 引用\n`code`"
+        out = rag.tidy_answer(raw)
+        self.assertNotIn("**", out)
+        self.assertNotIn("#", out)
+        self.assertIn("· 项目一", out)
+        self.assertIn("1、第一", out)
+        self.assertNotIn("[1]\n", out + "\n")
+
+    def test_fix_citations(self):
+        top = [
+            {"path": "a.md", "seq": 0, "heading": "住宿", "text": "一线城市住宿每晚上限 600 元。"},
+            {"path": "b.md", "seq": 0, "heading": "备份", "text": "数据库每天 01:30 做全量备份。"},
+        ]
+        ans, fixes = rag.fix_citations("一线城市住宿上限 600 元[2]。", top)
+        self.assertIn("[1]", ans)
+        self.assertNotIn("[2]", ans)
+        self.assertEqual(fixes, 1)
+        ans2, fixes2 = rag.fix_citations("一线城市住宿上限 600 元[1]。", top)
+        self.assertEqual(ans2, "一线城市住宿上限 600 元[1]。")
+        self.assertEqual(fixes2, 0)
+
+    def test_build_messages_long(self):
+        top = [{"path": "a.md", "seq": 0, "heading": "h", "text": "t"}]
+        m = rag.build_messages("问题", top)
+        self.assertIn("120 字", m[0]["content"])
+        m2 = rag.build_messages("问题", top, long_answer=True)
+        self.assertIn(str(rag.LONG_ANSWER_CHARS), m2[0]["content"])
+
+
+class IndexTest(unittest.TestCase):
+    def setUp(self):
+        self._old_db = rag.DB_PATH
+        self._old_embed = rag.embed
+        self.db = os.path.join(_TMP, "idx_%s.db" % self._testMethodName)
+        if os.path.exists(self.db):
+            os.remove(self.db)
+        rag.DB_PATH = self.db
+        rag.embed = _fake_embed
+        self.docs = tempfile.mkdtemp(dir=_TMP)
+
+    def tearDown(self):
+        rag.DB_PATH = self._old_db
+        rag.embed = self._old_embed
+
+    def _write(self, name, text):
+        p = os.path.join(self.docs, name)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        return p
+
+    def test_incremental_and_pending(self):
+        self._write("a.md", "# 制度\n\n## 住宿\n\n一线城市每晚上限 650 元。")
+        self._write("b.md", "# 流程\n\n## 报销\n\n出差结束后 25 个自然日内提交。")
+        res = rag.index_dir(self.docs, log=lambda m: None)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["added"], 2)
+        info = rag.db_info()
+        self.assertEqual(len(info["docs"]), 2)
+        self.assertEqual(info["dirs"], [self.docs])
+        self.assertEqual(rag.pending_changes()["total"], 0)
+
+        res = rag.index_dir(self.docs, log=lambda m: None)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["added"], 0)  # 无变化
+
+        p = self._write("a.md", "# 制度\n\n## 住宿\n\n一线城市每晚上限 700 元。")
+        os.utime(p, (os.path.getmtime(p) + 5, os.path.getmtime(p) + 5))
+        self._write("c.txt", "新增文件：值班补贴每天 300 元。")
+        os.remove(os.path.join(self.docs, "b.md"))
+        pend = rag.pending_changes()
+        self.assertEqual((pend["added"], pend["modified"], pend["removed"]), (1, 1, 1))
+
+        res = rag.index_dir(self.docs, log=lambda m: None)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["added"], 2)
+        self.assertEqual(res["removed"], 1)
+        self.assertEqual(len(rag.db_info()["docs"]), 2)
+
+        hits = rag.retrieve("住宿上限", k=2)
+        self.assertTrue(hits)
+        self.assertIn("a.md", [os.path.basename(h["path"]) for h in hits])
+
+    def test_cancel_before_start(self):
+        self._write("a.md", "# 标题\n\n内容")
+        ev = threading.Event()
+        ev.set()
+        res = rag.index_dir(self.docs, cancel=ev, log=lambda m: None)
+        self.assertTrue(res["cancelled"])
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(rag.db_info()["docs"]), 0)
+
+    def test_cancel_during_embed_keeps_db(self):
+        self._write("a.md", "# 标题\n\n原始内容")
+        self.assertTrue(rag.index_dir(self.docs, log=lambda m: None)["ok"])
+
+        def embed_cancel(texts, keep_alive="10m", evict_chat=False, progress=None, cancel=None):
+            raise rag.IndexCancelled()
+
+        rag.embed = embed_cancel
+        self._write("b.md", "# 标题\n\n新内容")
+        os.remove(os.path.join(self.docs, "a.md"))
+        res = rag.index_dir(self.docs, log=lambda m: None)
+        self.assertTrue(res["cancelled"])
+        info = rag.db_info()
+        self.assertEqual(len(info["docs"]), 1)
+        self.assertEqual(os.path.basename(info["docs"][0]), "a.md")
+
+    def test_route_and_list(self):
+        self._write("a.md", "# 制度\n\n## 住宿\n\n一线城市每晚上限 650 元。")
+        rag.index_dir(self.docs, log=lambda m: None)
+        hit = rag.route_question("索引目录是哪里？")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit[0], "dir")
+        self.assertIn(self.docs, hit[1])
+        hit = rag.route_question("列出所有资料文件")
+        self.assertEqual(hit[0], "list")
+        self.assertIn("a.md", hit[1])
+        self.assertIsNone(rag.route_question("住宿上限是多少？"))
+
+
+class McpClientTest(unittest.TestCase):
+    def test_flatten_and_names(self):
+        self.assertEqual(mcp_client._flatten_result({"content": [{"type": "text", "text": "hi"}]}), "hi")
+        self.assertIn("没有返回", mcp_client._flatten_result({"content": []}))
+        self.assertEqual(mcp_client._flatten_result({"content": [{"type": "resource", "resource": {"uri": "u"}}]}), "u")
+        srv = mcp_client.MCPServer("demo", "python")
+        self.assertEqual(srv.timeout, 30)
+        self.assertFalse(srv.alive())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

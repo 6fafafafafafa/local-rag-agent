@@ -10,6 +10,8 @@ rag.db
 rag.db-shm
 rag.db-wal
 exports/
+logs/
+eval_report.json
 ui.log
 selftest.log
 
