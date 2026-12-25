@@ -1,0 +1,18 @@
+{
+  "chat_model": "qwen3.5:4b",
+  "embed_model": "bge-m3",
+  "top_k": 5,
+  "chunk_size": 500,
+  "chunk_overlap": 80,
+  "num_ctx": 4096,
+  "num_predict": 384,
+  "temperature": 0.2,
+  "default_dir": "D:\\dataindex",
+  "keep_alive": "10m",
+  "search_budget_chars": 2500,
+  "tool_result_chars": 1800,
+  "history_turns": 2,
+  "history_budget_chars": 900,
+  "system_prompt": "",
+  "agent_system_prompt": ""
+}

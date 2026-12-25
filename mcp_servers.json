@@ -1,0 +1,16 @@
+{
+  "servers": [
+    {
+      "name": "demo",
+      "command": "python",
+      "args": ["mcp_demo_server.py"],
+      "enabled": true
+    },
+    {
+      "name": "weather",
+      "command": "python",
+      "args": ["mcp_weather_server.py"],
+      "enabled": true
+    }
+  ]
+}

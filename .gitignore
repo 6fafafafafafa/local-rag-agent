@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行数据与日志
+rag.db
+rag.db-shm
+rag.db-wal
+exports/
+ui.log
+selftest.log
+
+# 打包产物
+build/
+dist/
+*.spec
+*.exe
+
+# 系统文件
+.DS_Store
+Thumbs.db
