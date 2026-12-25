@@ -101,6 +101,12 @@ class ParseTest(unittest.TestCase):
         with open(p, "w", encoding="utf-8") as f:
             f.write("a,b\n1,2\n")
         self.assertIn("1,2", rag.read_text(p))
+        p = os.path.join(d, "conf.json")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write('{"住宿上限": 650}')
+        self.assertIn("住宿上限", rag.read_text(p))
+        self.assertIn(".json", rag.SUPPORTED_EXT)
+        self.assertIn(".yaml", rag.SUPPORTED_EXT)
 
     def test_sections_and_chunks(self):
         text = "# 总则\n\n## 范围\n\n第一段。\n\n## 标准\n\n第二段。"
@@ -162,6 +168,17 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(rag.rewrite_query("住宿标准是多少？", hist), "住宿标准是多少？")
         self.assertEqual(rag.rewrite_query("那呢？", []), "那呢？")
 
+    def test_kw_score_boost(self):
+        # 标题命中加权：同样正文，标题包含查询词的得分更高
+        s_head = rag.kw_score("住宿标准", "住宿标准", "正文内容")
+        s_plain = rag.kw_score("住宿标准", "其他", "正文内容")
+        self.assertGreater(s_head, s_plain)
+        # 数字关键词命中加权
+        s_num = rag.kw_score("上限 650", "其他", "每晚上限 650 元")
+        s_no = rag.kw_score("上限 650", "其他", "每晚上限 700 元")
+        self.assertGreater(s_num, s_no)
+        self.assertEqual(rag.kw_score("", "h", "t"), 0.0)
+
 
 class AnswerTest(unittest.TestCase):
     def test_strip_md_and_tidy(self):
@@ -194,6 +211,16 @@ class AnswerTest(unittest.TestCase):
         self.assertIn("120 字", m[0]["content"])
         m2 = rag.build_messages("问题", top, long_answer=True)
         self.assertIn(str(rag.LONG_ANSWER_CHARS), m2[0]["content"])
+        self.assertIn("当前本机时间", m[0]["content"])
+
+    def test_now_and_tools(self):
+        now = rag._now_text()
+        self.assertRegex(now, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2} 星期[一二三四五六日]$")
+        names = [t["function"]["name"] for t in rag.LOCAL_TOOLS]
+        for n in ("search_docs", "list_files", "read_file", "get_time"):
+            self.assertIn(n, names)
+        props = rag.LOCAL_TOOLS[0]["function"]["parameters"]["properties"]
+        self.assertIn("scope", props)
 
 
 class IndexTest(unittest.TestCase):
@@ -238,6 +265,10 @@ class IndexTest(unittest.TestCase):
         os.remove(os.path.join(self.docs, "b.md"))
         pend = rag.pending_changes()
         self.assertEqual((pend["added"], pend["modified"], pend["removed"]), (1, 1, 1))
+        det = rag.pending_changes(detail=True)
+        self.assertEqual([os.path.basename(p) for p in det["added_paths"]], ["c.txt"])
+        self.assertEqual([os.path.basename(p) for p in det["modified_paths"]], ["a.md"])
+        self.assertEqual([os.path.basename(p) for p in det["removed_paths"]], ["b.md"])
 
         res = rag.index_dir(self.docs, log=lambda m: None)
         self.assertTrue(res["ok"])

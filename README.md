@@ -1,20 +1,20 @@
 # 本机资料检索 Agent（local-rag-agent）
 
-一个完全在本机运行、离线可用的资料检索与问答助手：把本地文件夹（txt / md / docx / pdf / xlsx / pptx）索引进 SQLite，用 Ollama 上的小模型做检索增强问答（RAG），并支持通过 MCP 协议调用外部工具（时间、员工查询、天气等），带原生桌面窗口与网页界面。
+一个完全在本机运行、离线可用的资料检索与问答助手：把本地文件夹（txt / md / docx / pdf / xlsx / pptx 等）索引进 SQLite，用 Ollama 上的小模型做检索增强问答（RAG），并支持通过 MCP 协议调用外部工具（时间、员工查询、天气等），带原生桌面窗口与网页界面。
 
 ## 功能特性
 
-- **本地 RAG**：文档解析 → 分块 → `bge-m3` 向量化 → SQLite 单文件存储 → 向量 + 关键词混合召回（RRF）→ `qwen3.5:4b` 生成带引用 `[n]` 的回答
+- **本地 RAG**：文档解析 → 分块 → `bge-m3` 向量化 → SQLite 单文件存储 → 向量 + 关键词混合召回（RRF，标题与数字关键词加权）→ `qwen3.5:4b` 生成带引用 `[n]` 的回答
 - **引用可核验**：回答自动做引用编号校验与修正，界面展示来源片段，点击文件名可直接打开原文件
-- **工具调用（MCP）**：本地工具 `search_docs`（支持 `scope` 限定文档范围）/ `list_files` / `read_file`，并通过 stdio JSON-RPC 接入 MCP 服务（`demo`：当前时间、员工查询；`weather`：天气）；调用超时 30 秒，超时或进程退出自动重启并重试
-- **多格式资料**：`.txt` `.md` `.docx` `.pdf` `.xlsx` `.xls` `.pptx` `.csv` `.tsv` `.html`，自动兼容 UTF-8 / GBK(GB18030) 编码；支持多目录、增量索引
+- **工具调用（MCP）**：本地工具 `search_docs`（支持 `scope` 限定文档范围）/ `list_files` / `read_file` / `get_time`（当前日期时间，系统提示中也会注入当前时间），并通过 stdio JSON-RPC 接入 MCP 服务（`demo`：当前时间、员工查询；`weather`：天气）；调用超时 30 秒，超时或进程退出自动重启并重试
+- **多格式资料**：`.txt` `.md` `.docx` `.pdf` `.xlsx` `.xls` `.pptx` `.csv` `.tsv` `.html` `.json` `.log` `.yaml` `.yml` `.ini` `.xml` `.conf`，自动兼容 UTF-8 / GBK(GB18030) 编码；支持多目录、增量索引
 - **多轮对话**：保留最近几轮对话历史并计入上下文预算；追问自动做查询改写（“那…呢”补全上一轮问题）
 - **上下文与显存控制**：`search_docs` 结果总量与单条工具结果均有字数上限；索引与问答阶段互斥调度，避免两个模型同时占用显存
 - **场景化回答**：默认 120 字以内；用户要求“展开/详细/分步骤/对比”时放宽到 `long_answer_chars` 并分条说明
 - **双界面**：`webui.py` 提供 127.0.0.1 网页版（SSE 流式输出）；`app.py` 用 pywebview 封装为原生桌面窗口，可打包成单个 exe
-- **可视化配置**：界面右上角“设置”面板可改模型、召回数、分块、生成参数、预算、提示词等，保存即热生效（写入 `config.json`）；也可直接编辑文件
+- **可视化配置**：界面右上角“设置”面板可改模型、召回数、分块、生成参数、预算、提示词等，保存即热生效（写入 `config.json`）；也可直接编辑文件；“打开目录”按钮直接在文件管理器中打开当前资料文件夹
 - **后台索引**：重建索引 / 更换目录在后台执行，带进度条与日志，可随时取消（取消不改动知识库）
-- **状态自检**：顶栏提示 Ollama 是否可用 / 缺少哪些模型、磁盘资料是否有新增修改删除
+- **状态自检**：顶栏提示 Ollama 是否可用 / 缺少哪些模型、磁盘资料是否有新增修改删除；CLI 提供 `doctor`（配置/索引/Ollama/MCP 体检）与 `pending`（待索引变化清单）
 - **审计日志**：提问、工具调用、索引操作写入 `logs/audit.log`（JSONL）
 
 ## 环境要求
@@ -36,6 +36,8 @@ python rag.py index "D:\dataindex"
 python rag.py ask "一线城市出差住宿每晚上限是多少？"
 python rag.py search "试用期"     # 只检索不生成
 python rag.py list               # 查看已索引文件
+python rag.py pending            # 查看待索引的新增/修改/删除文件
+python rag.py doctor             # 体检：配置、索引、Ollama、MCP 工具
 
 # 3. 网页版界面（http://127.0.0.1:7860）
 python webui.py --open
@@ -64,7 +66,7 @@ python -m PyInstaller --noconfirm --onefile --name mcp_runner ^
 
 ## 配置说明（config.json）
 
-首次运行会自动在程序目录生成 `config.json`，修改后重启程序生效：
+首次运行会自动在程序目录生成 `config.json`，在界面“设置”里修改保存后立即生效（也可直接编辑文件后重启）：
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
@@ -101,7 +103,7 @@ python -m PyInstaller --noconfirm --onefile --name mcp_runner ^
 ## 测试与评测
 
 ```bash
-# 离线单元测试（不依赖 Ollama，18 项；CI 也会跑）
+# 离线单元测试（不依赖 Ollama，20 项；CI 也会跑）
 python -m unittest discover -s tests -v
 
 # 自动评测（需 Ollama 已启动且已建好索引）：54 题，覆盖事实/多跳/拒答/工具/路由/多轮
@@ -112,6 +114,22 @@ python eval_auto.py --only f01,r01,u02
 # 网页接口回归（需先启动 webui.py）
 python eval_web.py
 ```
+
+**最近一次全量评测结果**（2026-12-26，dev 分支；i7-12700H / RTX 3050 Ti 4GB / 16GB，`qwen3.5:4b` + `bge-m3`，示例资料库 21 个文件）：
+
+| 类型 | 通过/总数 | 通过率 |
+|---|---|---|
+| fact 事实 | 38/39 | 97% |
+| multihop 多跳 | 4/4 | 100% |
+| refusal 拒答 | 3/3 | 100% |
+| tool 工具调用 | 3/3 | 100% |
+| route 路由 | 2/2 | 100% |
+| followup 多轮 | 3/3 | 100% |
+| **合计** | **53/54** | **98.1%** |
+
+- 工具选择正确率 2/2（100%，指需要 MCP 工具的题目）；`现在几点了` 由系统注入的当前时间直接作答，不再误拒答
+- 唯一未通过的 f38（食堂午餐补贴）为小模型偶发误拒答，单独复测通过；平均每题约 20 秒
+- 离线单元测试 20 项全部通过；桌面版 exe `--selftest` 全部通过
 
 ## 项目结构
 

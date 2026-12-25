@@ -76,7 +76,7 @@ def selftest():
         info = rag.db_info()
         log("db_dir:", info["dir"], "docs:", len(info["docs"]), "chunks:", info["chunks"])
         log("config:", rag.CONFIG_PATH, os.path.exists(rag.CONFIG_PATH), "top_k:", rag.TOP_K, "chat:", rag.CHAT_MODEL)
-        for mod in ("pypdf", "openpyxl"):
+        for mod in ("pypdf", "openpyxl", "xlrd"):
             try:
                 __import__(mod)
                 log("parser %s: OK" % mod)
@@ -101,6 +101,7 @@ def selftest():
         m = rag.get_mcp()
         log("mcp_servers:", [s.name for s in m.servers], "errors:", m.errors)
         log("tools:", [t["function"]["name"] for t in m.tool_specs()])
+        log("local_tools:", [t["function"]["name"] for t in rag.LOCAL_TOOLS], "now:", rag._now_text())
         log("weather:", m.call("mcp__weather__get_weather", {"city": "清远"}).replace("\n", " ")[:80])
         log("employee:", m.call("mcp__demo__lookup_employee", {"employee_id": "E1001"}))
         hits = rag.retrieve("住宿标准")

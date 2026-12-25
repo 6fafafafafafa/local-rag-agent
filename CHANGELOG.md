@@ -9,22 +9,30 @@
 - **资料变化检测**：磁盘上新增 / 修改 / 删除的文件会在顶栏提示“有 N 个文件变化”，点“重建索引”即可增量更新
 - **Ollama 状态检测**：未启动或缺少模型时顶部横幅中文提示，并给出 `ollama serve` / `ollama pull` 指引
 - **新工具 `read_file`**：按文件名或章节读取索引文件正文，用于检索片段不完整时深入查看（结果不参与 `[n]` 编号）
+- **新工具 `get_time` 与时间注入**：本地工具返回当前日期/时间/星期；系统提示中也会注入当前时间，回答“今天几号/是否逾期”这类问题不再靠猜
 - **`search_docs` 支持 `scope` 参数**：只在该目录名或文件名包含关键词的文档中检索
 - **查询改写**：多轮追问（“那…呢”“这个…”“刚才…”）在调用检索时自动补全上一轮问题，模型自己发起的 `search_docs` 与兜底检索都生效
 - **提示词场景分支**：用户要求“展开 / 详细 / 分步骤 / 对比”等时，放宽字数到 `long_answer_chars`（默认 400）并分条说明；内置提示词补充简短 few-shot 示例
-- **新格式**：`.csv`、`.tsv`、`.html` / `.htm`（去标签、跳过 script/style）、`.xls`（需 `xlrd`）
+- **新格式**：`.csv`、`.tsv`、`.html` / `.htm`（去标签、跳过 script/style）、`.xls`（需 `xlrd`），以及纯文本类 `.json` `.log` `.yaml` `.yml` `.ini` `.xml` `.conf`
+- **CLI 体检与待办**：`python rag.py doctor`（配置、索引、Ollama、MCP 工具一次看完）与 `python rag.py pending`（列出待索引的新增/修改/删除文件）
 - **审计日志**：提问、工具调用、索引操作写入 `logs/audit.log`（JSONL，可在设置中关闭）
 - **“新对话”按钮**：清空消息与多轮上下文
+- **“打开目录”按钮**：在文件管理器中打开当前资料目录（`POST /api/open_dir`），方便往知识库里放资料
 - **自动评测**：`eval_set.json`（54 题：事实 / 多跳 / 拒答 / 工具 / 路由 / 多轮）+ `eval_auto.py`（统计准确率与工具选择正确率，可输出 JSON 报告）
-- **离线单元测试**：`tests/test_unit.py`（18 项，不依赖 Ollama）与 GitHub Actions CI（`.github/workflows/ci.yml`）
+- **离线单元测试**：`tests/test_unit.py`（20 项，不依赖 Ollama）与 GitHub Actions CI（`.github/workflows/ci.yml`）
+- **自动评测结果**：54 题全量评测 53/54 通过（98.1%），工具选择 2/2；唯一未通过项为小模型偶发误拒答，复测通过
 - `LICENSE`（MIT）、`.gitattributes`
 
 ### 改进
+- 关键词召回加权：标题命中、含数字的关键词（金额/比例/天数）各加权 0.5，提升“标题即主题/数字即答案”片段的排名
 - MCP 调用超时从 120 秒缩短到 30 秒（`config.mcp_timeout` 可调）；超时或进程退出时自动重启服务并重试一次
 - `rag.py` 检索 / 切块 / 问答的默认参数改为运行时读取配置，热更新后立即生效
 - 索引取消或异常时回滚未提交的数据库改动并释放写锁；SQLite 连接增加 30 秒 busy 超时
 - Ollama 连接失败返回中文引导信息，不再是英文 `URLError`
 - `retrieve()` 索引为空时抛出可读错误，不再 `sys.exit`
+- `pending_changes(detail=True)` 可返回具体的新增/修改/删除文件路径；`doctor` 自检增加 `xlrd` 与本地工具检查
 
 ### 修复
 - 取消索引后再次索引可能报 `database is locked` 的问题
+- 无来源片段时（纯历史追问）`fix_citations` 报 `max() iterable argument is empty` 的问题
+- 提示词调整：只有所有片段都确实不涉及问题时才拒答，避免片段里有数字却误拒答

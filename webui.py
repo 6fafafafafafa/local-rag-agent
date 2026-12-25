@@ -198,6 +198,29 @@ def open_document(path):
     return {"ok": True, "path": path}
 
 
+def open_index_dir():
+    """用系统文件管理器打开当前索引目录，方便往里放资料。"""
+    info = rag.db_info()
+    dirs = info.get("dirs") or ([info["dir"]] if info.get("dir") else [])
+    if not dirs:
+        return {"ok": False, "error": "还没有索引目录，请先点“更换目录”选择资料文件夹"}
+    target = dirs[0]
+    if not os.path.isdir(target):
+        return {"ok": False, "error": "目录不存在：%s" % target}
+    try:
+        if os.name == "nt":
+            os.startfile(target)  # noqa: S606
+        elif sys.platform == "darwin":
+            import subprocess
+            subprocess.Popen(["open", target])
+        else:
+            import subprocess
+            subprocess.Popen(["xdg-open", target])
+    except Exception as e:
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+    return {"ok": True, "path": target}
+
+
 def export_text(text):
     """把对话记录保存到程序目录 exports/ 下，返回保存路径。"""
     text = str(text or "").strip()
@@ -277,6 +300,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, update_config(patch))
         elif path == "/api/open":
             self._json(200, open_document(body.get("path")))
+        elif path == "/api/open_dir":
+            self._json(200, open_index_dir())
         elif path == "/api/export":
             self._json(200, export_text(body.get("text")))
         elif path == "/api/ask":

@@ -83,7 +83,8 @@ _FLOAT_RANGES = {"temperature": (0.0, 1.5)}
 _STR_KEYS = ("chat_model", "embed_model", "default_dir", "keep_alive", "system_prompt", "agent_system_prompt")
 _KEEP_ALIVE_RE = re.compile(r"^(-1|0|\d+[smh]?)$")
 SUPPORTED_EXT = {".md", ".markdown", ".txt", ".docx", ".pdf", ".xlsx", ".pptx",
-                 ".xls", ".csv", ".tsv", ".html", ".htm"}
+                 ".xls", ".csv", ".tsv", ".html", ".htm",
+                 ".json", ".log", ".yaml", ".yml", ".ini", ".xml", ".conf"}
 
 
 def load_config():
@@ -131,7 +132,7 @@ BUILTIN_AGENT_SYSTEM_PROMPT = (
     "你是一个本地资料检索助手，可以调用工具。\n"
     "规则：\n"
     "1. 凡是涉及公司制度、流程、规定、资料内容的问题，必须先调用 search_docs 工具检索，再依据返回的片段回答，不要凭记忆直接回答。\n"
-    "2. 需要列文件清单时调用 list_files；片段不够完整、需要看整篇或某章节全文时调用 read_file；涉及当前时间、员工信息等实时或业务数据时，调用名字以 mcp__ 开头的 MCP 工具。\n"
+    "2. 需要列文件清单时调用 list_files；片段不够完整、需要看整篇或某章节全文时调用 read_file；涉及当前日期、时间、星期或截止期限计算时调用 get_time；涉及员工信息等实时或业务数据时，调用名字以 mcp__ 开头的 MCP 工具。\n"
     "3. 只能依据工具返回的内容回答，不得使用工具结果以外的知识。每个结论后用 [编号] 标注来源（编号用 search_docs 返回的编号），例如 [1][2]。\n"
     "4. 只有所有片段都确实不涉及问题时才回答“资料库中没有找到相关内容”，不要编造；片段里只要有相关规定或数字，就必须仔细读完并提取作答，不要轻易说没找到。\n"
     "5. 输出纯文本，不要使用任何 Markdown 记号（不要 ** 加粗、* 或 - 列表、# 标题、` 代码、| 表格）；需要分条时用「1、」「2、」开头，每条单独一行。\n"
@@ -430,7 +431,7 @@ def read_text(path):
     global _parse_error
     _parse_error = ""
     ext = os.path.splitext(path)[1].lower()
-    if ext in (".md", ".markdown", ".txt"):
+    if ext in (".md", ".markdown", ".txt", ".json", ".log", ".yaml", ".yml", ".ini", ".xml", ".conf"):
         with open(path, "rb") as f:
             return _decode_text(f.read())
     if ext in (".csv", ".tsv"):
@@ -705,13 +706,17 @@ def db_info():
     return {"dir": directory, "dirs": dirs, "indexed_at": meta.get("indexed_at", ""), "docs": docs, "chunks": chunks}
 
 
-def pending_changes(info=None):
-    """对比索引库与磁盘：返回新增 / 修改 / 删除的文件数量（只看 mtime 与文件清单，很快）。"""
+def pending_changes(info=None, detail=False):
+    """对比索引库与磁盘：返回新增 / 修改 / 删除的文件数量（只看 mtime 与文件清单，很快）。
+    detail=True 时额外返回 added_paths / modified_paths / removed_paths 列表。"""
+    empty = {"added": 0, "modified": 0, "removed": 0, "total": 0}
+    if detail:
+        empty.update({"added_paths": [], "modified_paths": [], "removed_paths": []})
     try:
         info = info or db_info()
         dirs = info.get("dirs") or []
         if not dirs:
-            return {"added": 0, "modified": 0, "removed": 0, "total": 0}
+            return empty
         con = connect()
         stored = {p: m for p, m in con.execute("SELECT path, mtime FROM docs")}
         disk = set()
@@ -732,10 +737,14 @@ def pending_changes(info=None):
                     modified.append(p)
             except OSError:
                 continue
-        return {"added": len(added), "modified": len(modified), "removed": len(removed),
-                "total": len(added) + len(modified) + len(removed)}
+        res = {"added": len(added), "modified": len(modified), "removed": len(removed),
+               "total": len(added) + len(modified) + len(removed)}
+        if detail:
+            res.update({"added_paths": sorted(added), "modified_paths": sorted(modified),
+                        "removed_paths": sorted(removed)})
+        return res
     except Exception:
-        return {"added": 0, "modified": 0, "removed": 0, "total": 0}
+        return empty
 
 
 _DIR_RE = re.compile(r"(检索|索引|搜索|知识库|资料库).{0,10}(目录|路径|位置|地址|文件夹)"
@@ -995,6 +1004,70 @@ def cmd_list():
         print("  %s  (%d 片段, 修改于 %s)" % (rel(p), n, time.strftime("%Y-%m-%d %H:%M", time.localtime(m))))
 
 
+def cmd_pending():
+    """对比磁盘与索引库，列出待索引的新增 / 修改 / 删除文件。"""
+    info = db_info()
+    res = pending_changes(info, detail=True)
+    print("索引目录：%s" % (info["dir"] or "（未记录）"))
+    print("已索引 %d 个文件、%d 个片段；待处理变化 %d 项。" % (len(info["docs"]), info["chunks"], res["total"]))
+    if not res["total"]:
+        print("索引已是最新，无需重建。")
+        return
+    for key, label in (("added_paths", "新增"), ("modified_paths", "修改"), ("removed_paths", "已删除")):
+        paths = res.get(key) or []
+        if paths:
+            print("\n%s（%d）：" % (label, len(paths)))
+            for p in paths[:50]:
+                print("  - " + rel(p))
+            if len(paths) > 50:
+                print("  … 其余 %d 个未显示" % (len(paths) - 50))
+    print("\n运行 python rag.py index \"%s\" 可增量更新索引。" % (info["dir"] or "目录"))
+
+
+def cmd_doctor():
+    """体检：配置文件、索引、待处理变化、Ollama 与模型、MCP 工具、审计日志。"""
+    print("=== 本机资料检索 Agent 体检 ===")
+    print("程序目录：%s" % HERE)
+    print("配置文件：%s（%s）" % (CONFIG_PATH, "存在" if os.path.exists(CONFIG_PATH) else "不存在，使用默认值"))
+    print("数据库  ：%s（%s）" % (DB_PATH, "存在" if os.path.exists(DB_PATH) else "不存在"))
+    print("模型配置：生成=%s  向量=%s  top_k=%d  num_ctx=%d  keep_alive=%s" % (
+        CHAT_MODEL, EMBED_MODEL, TOP_K, CHAT_OPTIONS.get("num_ctx", 0), KEEP_ALIVE))
+    info = db_info()
+    print("索引目录：%s" % (info["dir"] or "（未记录）"))
+    print("索引概况：%d 个文件、%d 个片段，最近索引 %s" % (
+        len(info["docs"]), info["chunks"], info["indexed_at"] or "（未知）"))
+    if not info["docs"]:
+        print("  [警告] 索引为空：请先运行 python rag.py index \"资料目录\" 或在界面点“重建索引”")
+    else:
+        pend = pending_changes(info)
+        if pend["total"]:
+            print("  [提示] 资料有变化：新增 %d、修改 %d、删除 %d（运行 python rag.py pending 查看，或重建索引）"
+                  % (pend["added"], pend["modified"], pend["removed"]))
+        else:
+            print("  [正常] 索引与磁盘一致")
+    st = ollama_status(force=True)
+    if st["ok"]:
+        print("Ollama  ：可用（%s），已安装模型 %d 个" % (st["url"], len(st["models"])))
+        if st["missing"]:
+            print("  [警告] 缺少模型：%s（请执行 ollama pull 模型名）" % ", ".join(st["missing"]))
+        else:
+            print("  [正常] 所需模型均已安装：%s、%s" % (CHAT_MODEL, EMBED_MODEL))
+    else:
+        print("Ollama  ：[警告] %s" % st["error"])
+    try:
+        mcp = get_mcp()
+        specs = mcp.tool_specs()
+        print("MCP 工具：%d 个（%s）" % (len(specs), "、".join(
+            s["function"]["name"] for s in specs[:8]) + ("…" if len(specs) > 8 else "")))
+        for err in (mcp.errors or [])[:5]:
+            print("  [警告] " + str(err))
+    except Exception as e:
+        print("MCP 工具：[警告] 初始化失败：%s" % e)
+    print("本地工具：%s" % "、".join(t["function"]["name"] for t in LOCAL_TOOLS))
+    print("审计日志：%s（%s）" % (os.path.join(LOG_DIR, "audit.log"),
+                              "已开启" if AUDIT_LOG else "已关闭（config.json 中 audit_log）"))
+
+
 def load_chunks(con):
     rows = con.execute("""SELECT c.id, c.seq, c.heading, c.text, c.vec, d.path
                           FROM chunks c JOIN docs d ON d.id = c.doc_id""").fetchall()
@@ -1021,6 +1094,17 @@ def tokenize(s):
     return set(words) | set(grams)
 
 
+def kw_score(query, heading, text):
+    """关键词得分：查询词覆盖率，标题命中与含数字关键词命中各加权 0.5。"""
+    qt = tokenize(query)
+    if not qt:
+        return 0.0
+    tt = tokenize(text)
+    ht = tokenize(heading or "")
+    qnum = {t for t in qt if any(ch.isdigit() for ch in t)}   # 含数字的词（金额/比例/天数/时限）
+    return (len(qt & tt) + 0.5 * len(qt & ht) + 0.5 * len(qnum & tt)) / len(qt)
+
+
 def retrieve(query, k=None, scope=None):
     k = TOP_K if k is None else k
     con = connect()
@@ -1033,13 +1117,11 @@ def retrieve(query, k=None, scope=None):
             return []
         raise RuntimeError("索引为空，请先索引资料（python rag.py index 目录 或界面点“重建索引”）")
     qv = array.array("f", embed([query], keep_alive="1m")[0])
-    qt = tokenize(query)
     for c in chunks:
         c["vec_score"] = cosine(qv, c["vec"])
-        tt = tokenize(c["heading"] + "\n" + c["text"])
-        c["kw_score"] = (len(qt & tt) / len(qt)) if qt else 0.0
-    by_vec = sorted(range(len(chunks)), key=lambda i: -chunks[i]["vec_score"])
-    by_kw = sorted(range(len(chunks)), key=lambda i: -chunks[i]["kw_score"])
+        c["kw_score"] = kw_score(query, c["heading"], c["text"])
+    by_vec = sorted(range(len(chunks)), key=lambda i: (-chunks[i]["vec_score"], i))
+    by_kw = sorted(range(len(chunks)), key=lambda i: (-chunks[i]["kw_score"], -chunks[i]["vec_score"], i))
     rrf = {}
     for r, i in enumerate(by_vec):
         rrf[i] = rrf.get(i, 0.0) + 1.0 / (60 + r + 1)
@@ -1222,7 +1304,7 @@ def build_messages(question, top, long_answer=False):
     for i, c in enumerate(top, 1):
         parts.append("[%d] 文件：%s｜章节：%s\n%s" % (i, rel(c["path"]), c["heading"] or "正文", c["text"]))
     user = "【资料片段】\n" + "\n\n".join(parts) + "\n\n【问题】" + question
-    sys_prompt = SYSTEM_PROMPT
+    sys_prompt = SYSTEM_PROMPT + "\n" + _now_context()
     if long_answer:
         sys_prompt += "\n6. 用户明确要求展开说明，可以放宽到 %d 字以内，按「1、」「2、」分条逐项说明。" % LONG_ANSWER_CHARS
     return [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}]
@@ -1315,7 +1397,22 @@ LOCAL_TOOLS = [
             "file": {"type": "string", "description": "文件名或相对路径（可用 list_files 查看）"},
             "section": {"type": "string", "description": "可选：章节名关键词，只返回标题包含该词的章节"}},
             "required": ["file"]}}},
+    {"type": "function", "function": {
+        "name": "get_time",
+        "description": "获取本机当前日期、时间、星期。用于回答“今天几号/星期几/现在几点”，或计算截止日期、是否逾期等。",
+        "parameters": {"type": "object", "properties": {}}}},
 ]
+
+_WEEKDAYS = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+
+
+def _now_text():
+    t = time.localtime()
+    return time.strftime("%Y-%m-%d %H:%M", t) + " " + _WEEKDAYS[t.tm_wday]
+
+
+def _now_context():
+    return "当前本机时间：%s（涉及今天/本周/截止日期时以此为准，需要时也可调用 get_time）。" % _now_text()
 
 _CHITCHAT_RE = re.compile(r"^(你好|您好|hi|hello|嗨|哈喽|在吗|你是谁|谢谢|多谢)", re.I)
 _FOLLOWUP_RE = re.compile(r"刚才|刚刚|之前(问|说|聊)|上面(说|提|讲|的)|上一(个|条|轮|句|次|题)|我问的|你说的|复述|我问了什么|我说了什么")
@@ -1341,7 +1438,11 @@ def _source_dicts(sources):
 
 
 def _refusal_hint(text):
-    if any(k in text for k in ("资料库中没有找到", "没有找到相关内容", "没有提到", "资料中没有")):
+    s = (text or "").strip()
+    if len(s) > 120 or re.search(r"\[\d+\]", s):
+        return ""   # 带引用或较长的回答视为正常作答，避免正文里出现“找不到”等词被误判
+    if any(k in s for k in ("资料库中没有找到", "没有找到相关内容", "未找到", "找不到", "没有提到",
+                            "资料中没有", "没有相关信息", "没有相关记录")):
         info = db_info()
         return "没有在资料库里找到相关内容。当前索引目录 %s（%d 个文件）；如需补充资料，请放入该目录后点“重建索引”。" % (
             info["dir"] or "（未记录）", len(info["docs"]))
@@ -1436,6 +1537,8 @@ def agent_stream(question, top_k=None, max_rounds=4, history=None):
             budget_left[0] -= min(len(body), budget)
             return ("文件：%s（正文 %d 字）\n%s\n（read_file 的结果不参与 [n] 编号；引用请使用 search_docs 返回的编号）"
                     % (rel(path), len(body), clipped)), "读取 %s（%d 字）" % (os.path.basename(path), len(body))
+        if name == "get_time":
+            return "当前本机时间：%s" % _now_text(), "当前时间"
         if name.startswith("mcp__"):
             try:
                 text = mcp.call(name, args or {})
@@ -1446,7 +1549,7 @@ def agent_stream(question, top_k=None, max_rounds=4, history=None):
             return clipped, note
         return "未知工具：%s" % name, "未知工具"
 
-    system_prompt = AGENT_SYSTEM_PROMPT
+    system_prompt = AGENT_SYSTEM_PROMPT + "\n" + _now_context()
     if long_answer:
         system_prompt += ("\n9. 用户明确要求展开说明：可以放宽到 %d 字以内，按「1、」「2、」分条逐项说明，每条仍标注引用编号。"
                           % LONG_ANSWER_CHARS)
@@ -1575,6 +1678,8 @@ def main():
     p.add_argument("question")
     p.add_argument("-k", type=int, default=None)
     sub.add_parser("list", help="列出已索引文件")
+    sub.add_parser("pending", help="查看待索引的新增/修改/删除文件")
+    sub.add_parser("doctor", help="体检：配置、索引、Ollama、MCP 工具")
     args = ap.parse_args()
     if args.cmd == "index":
         cmd_index(args.directory)
@@ -1584,6 +1689,10 @@ def main():
         cmd_search(args.question, args.k)
     elif args.cmd == "list":
         cmd_list()
+    elif args.cmd == "pending":
+        cmd_pending()
+    elif args.cmd == "doctor":
+        cmd_doctor()
 
 
 if __name__ == "__main__":

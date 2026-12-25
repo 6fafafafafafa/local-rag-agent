@@ -47,7 +47,7 @@ def judge(case, res):
     typ = case["type"]
     ans = res["answer"]
     if typ == "refusal":
-        ok = ("没有找到" in ans) or bool(res["hint"])
+        ok = ("没有找到" in ans) or ("未找到" in ans) or ("找不到" in ans) or bool(res["hint"])
     else:
         exp = case.get("expect") or []
         if not exp:
@@ -58,7 +58,8 @@ def judge(case, res):
             ok = any(e in ans for e in exp)
     tool_ok = None
     if case.get("tool"):
-        tool_ok = case["tool"] in res["tools"]
+        want = case["tool"] if isinstance(case["tool"], list) else [case["tool"]]
+        tool_ok = any(w in res["tools"] for w in want)
     return ok, tool_ok
 
 

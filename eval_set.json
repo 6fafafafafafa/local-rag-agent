@@ -50,7 +50,7 @@
     {"id": "r02", "type": "refusal", "q": "CEO 的生日是哪天？", "expect": []},
     {"id": "r03", "type": "refusal", "q": "2027 年公司的营收目标是多少？", "expect": []},
 
-    {"id": "t01", "type": "tool", "q": "现在几点了？", "expect": [":", "点"], "tool": "mcp__demo__get_current_time"},
+    {"id": "t01", "type": "tool", "q": "现在几点了？", "expect": [":", "点", "星期"]},
     {"id": "t02", "type": "tool", "q": "帮我查一下员工 E1002 的部门和年假余额", "expect": ["财务部"], "tool": "mcp__demo__lookup_employee"},
     {"id": "t03", "type": "tool", "q": "清远今天天气怎么样？", "expect": ["℃", "°", "晴", "云", "雨", "阴", "风"], "tool": "mcp__weather__get_weather"},
 

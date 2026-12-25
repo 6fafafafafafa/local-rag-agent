@@ -88,6 +88,7 @@
   <span class="spacer"></span>
   <button id="btnNew" title="清空当前对话与多轮上下文">新对话</button>
   <button id="btnDir" title="更换要检索的文件夹">更换目录</button>
+  <button id="btnOpenDir" title="在文件管理器中打开当前资料目录，方便往里放资料">打开目录</button>
   <button id="btnIndex" title="对当前索引目录做增量索引">重建索引</button>
   <button id="btnExport" title="把本次对话记录导出为 txt 文件">导出记录</button>
   <button id="btnSettings" title="修改模型与检索参数（保存后立即生效）">设置</button>
@@ -476,6 +477,15 @@ $('btnDir').onclick = () => {
   startIndex(dir.trim());
 };
 $('btnIndex').onclick = () => { startIndex(''); };
+$('btnOpenDir').onclick = async () => {
+  try {
+    const r = await fetch('/api/open_dir', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+    const j = await r.json();
+    if (!j.ok) showHint('打开失败：' + (j.error || '未知错误'), 5000);
+  } catch (e) { showHint('打开失败：' + e.message, 5000); }
+};
 $('btnCancel').onclick = async () => {
   try {
     const r = await fetch('/api/index/cancel', {
