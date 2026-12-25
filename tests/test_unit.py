@@ -185,6 +185,8 @@ class AnswerTest(unittest.TestCase):
         ans2, fixes2 = rag.fix_citations("一线城市住宿上限 600 元[1]。", top)
         self.assertEqual(ans2, "一线城市住宿上限 600 元[1]。")
         self.assertEqual(fixes2, 0)
+        # 没有来源片段时（纯历史追问）不应报错
+        self.assertEqual(rag.fix_citations("您刚才问的是试用期[1]。", []), ("您刚才问的是试用期[1]。", 0))
 
     def test_build_messages_long(self):
         top = [{"path": "a.md", "seq": 0, "heading": "h", "text": "t"}]
