@@ -179,6 +179,12 @@ class BudgetTest(unittest.TestCase):
         self.assertGreater(s_num, s_no)
         self.assertEqual(rag.kw_score("", "h", "t"), 0.0)
 
+    def test_scope_ok(self):
+        self.assertTrue(rag._scope_ok("差旅", "差旅报销标准是多少"))
+        self.assertTrue(rag._scope_ok("运维", "那运维手册里的值班要求呢"))
+        self.assertFalse(rag._scope_ok("差旅", "食堂午餐补贴每人每天多少元"))
+        self.assertFalse(rag._scope_ok("", "食堂午餐补贴"))
+
 
 class AnswerTest(unittest.TestCase):
     def test_strip_md_and_tidy(self):
@@ -221,6 +227,26 @@ class AnswerTest(unittest.TestCase):
             self.assertIn(n, names)
         props = rag.LOCAL_TOOLS[0]["function"]["parameters"]["properties"]
         self.assertIn("scope", props)
+
+    def test_refusal_guard(self):
+        # 拒答识别：允许带引用的短拒答；正常带引用的回答不算拒答
+        self.assertTrue(rag._is_refusal("资料库中未找到关于食堂午餐补贴的金额信息（每人每天90元）[1]。"))
+        self.assertTrue(rag._is_refusal("资料库中没有找到相关内容。"))
+        self.assertFalse(rag._is_refusal("食堂午餐补贴为每人每天 37 元 [1]。"))
+        self.assertFalse(rag._is_refusal("找不到发票的不予报销 [1]。"))
+        # 强证据判定：问题关键词在片段中覆盖率高且片段含数字
+        chunks = [
+            {"heading": "正文", "text": "差旅报销标准：一线城市住宿每晚上限 650 元，餐费补贴每天 90 元。"},
+            {"heading": "正文", "text": "食堂午餐补贴为每人每天 37 元，直接打入餐卡；夜宵补贴每次 23 元。"},
+        ]
+        idx = rag._strong_evidence("食堂午餐补贴每人每天多少元？", chunks)
+        self.assertEqual(idx, 1)
+        # 拒答题不应被判定为“有强证据”
+        self.assertIsNone(rag._strong_evidence("公司年会在几月份举办？", chunks))
+        self.assertIsNone(rag._strong_evidence("2027 年公司的营收目标是多少？", chunks))
+        # 严格提示
+        m = rag.build_messages("问题", [{"path": "a.md", "seq": 0, "heading": "h", "text": "t"}], strict=True)
+        self.assertIn("不要回答“没有找到/未找到”", m[0]["content"])
 
 
 class IndexTest(unittest.TestCase):

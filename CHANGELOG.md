@@ -19,11 +19,13 @@
 - **“新对话”按钮**：清空消息与多轮上下文
 - **“打开目录”按钮**：在文件管理器中打开当前资料目录（`POST /api/open_dir`），方便往知识库里放资料
 - **自动评测**：`eval_set.json`（54 题：事实 / 多跳 / 拒答 / 工具 / 路由 / 多轮）+ `eval_auto.py`（统计准确率与工具选择正确率，可输出 JSON 报告）
-- **离线单元测试**：`tests/test_unit.py`（20 项，不依赖 Ollama）与 GitHub Actions CI（`.github/workflows/ci.yml`）
-- **自动评测结果**：54 题全量评测 53/54 通过（98.1%），工具选择 2/2；唯一未通过项为小模型偶发误拒答，复测通过
+- **离线单元测试**：`tests/test_unit.py`（22 项，不依赖 Ollama）与 GitHub Actions CI（`.github/workflows/ci.yml`）
+- **自动评测结果**：54 题全量评测 **54/54 通过（100%）**，工具选择 2/2（100%）
 - `LICENSE`（MIT）、`.gitattributes`
 
 ### 改进
+- **误拒答自动重试**：回答为“没找到”但片段关键词覆盖率高且含数字时，用更严格的提示重新生成一次，减少小模型明明有答案却拒答的情况（`refusal_retry` 写入审计日志）
+- **`scope` 防幻觉校验**：`search_docs` 的 `scope` 只有确实出现在查询文本里才生效，避免小模型凭空限定到无关目录造成漏召回（如问食堂补贴却限定“差旅”）
 - 关键词召回加权：标题命中、含数字的关键词（金额/比例/天数）各加权 0.5，提升“标题即主题/数字即答案”片段的排名
 - MCP 调用超时从 120 秒缩短到 30 秒（`config.mcp_timeout` 可调）；超时或进程退出时自动重启服务并重试一次
 - `rag.py` 检索 / 切块 / 问答的默认参数改为运行时读取配置，热更新后立即生效
@@ -31,6 +33,7 @@
 - Ollama 连接失败返回中文引导信息，不再是英文 `URLError`
 - `retrieve()` 索引为空时抛出可读错误，不再 `sys.exit`
 - `pending_changes(detail=True)` 可返回具体的新增/修改/删除文件路径；`doctor` 自检增加 `xlrd` 与本地工具检查
+- Web 接口 `/api/config`、`/api/index/status` 出错时返回 JSON 错误而不是断开连接
 
 ### 修复
 - 取消索引后再次索引可能报 `database is locked` 的问题

@@ -276,9 +276,15 @@ class Handler(BaseHTTPRequestHandler):
                 _access("status fail %s" % e)
                 self._json(500, {"error": str(e)})
         elif path == "/api/config":
-            self._json(200, config_public())
+            try:
+                self._json(200, config_public())
+            except Exception as e:
+                self._json(500, {"ok": False, "error": str(e)})
         elif path == "/api/index/status":
-            self._json(200, job_snapshot())
+            try:
+                self._json(200, job_snapshot())
+            except Exception as e:
+                self._json(500, {"ok": False, "error": str(e)})
         else:
             self._json(404, {"error": "not found"})
 

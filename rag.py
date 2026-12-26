@@ -1217,6 +1217,12 @@ def rewrite_query(question, history):
     return (q + " " + last_user[:80]).strip()
 
 
+def _scope_ok(scope, query):
+    """scope 只有在查询文本里确实出现时才生效，避免小模型凭空限定到无关目录导致漏召回。"""
+    s = str(scope or "").strip().lower()
+    return bool(s) and s in str(query or "").lower()
+
+
 def _prepare_history(history, max_turns=None, max_chars=None):
     """清洗多轮历史：只保留最近 max_turns 轮，截断单条长度并控制总字数，去掉旧引用编号。"""
     max_turns = HISTORY_TURNS if max_turns is None else max_turns
@@ -1299,7 +1305,7 @@ def tidy_answer(text):
     return out.strip()
 
 
-def build_messages(question, top, long_answer=False):
+def build_messages(question, top, long_answer=False, strict=False):
     parts = []
     for i, c in enumerate(top, 1):
         parts.append("[%d] 文件：%s｜章节：%s\n%s" % (i, rel(c["path"]), c["heading"] or "正文", c["text"]))
@@ -1307,6 +1313,9 @@ def build_messages(question, top, long_answer=False):
     sys_prompt = SYSTEM_PROMPT + "\n" + _now_context()
     if long_answer:
         sys_prompt += "\n6. 用户明确要求展开说明，可以放宽到 %d 字以内，按「1、」「2、」分条逐项说明。" % LONG_ANSWER_CHARS
+    if strict:
+        sys_prompt += ("\n7. 注意：上面的【资料片段】中已经包含与问题直接相关的规定或数字，请逐条仔细阅读每个片段，"
+                       "直接提取原文作答并标注 [编号]；不要回答“没有找到/未找到”。")
     return [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}]
 
 
@@ -1384,7 +1393,7 @@ LOCAL_TOOLS = [
         "description": "在本地资料库中检索与问题相关的片段，返回带全局编号的片段（含文件名、章节）。凡是涉及资料内容的问题都必须先调用本工具。",
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string", "description": "检索问题或关键词"},
-            "scope": {"type": "string", "description": "可选：只在该目录名或文件名包含此关键词的文档中检索（如“差旅”“运维”）"}},
+            "scope": {"type": "string", "description": "可选：仅当用户问题明确限定在某个目录或文件（如“差旅”“运维”）时才填写该目录名/文件名关键词；不确定时不要填"}},
             "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "list_files",
@@ -1449,10 +1458,41 @@ def _refusal_hint(text):
     return ""
 
 
-def _fixed_answer(question, top, long_answer=False):
+_REFUSAL_MARKS = ("没有找到", "未找到", "没有提到", "资料中没有", "没有相关信息", "没有相关记录",
+                  "无法回答", "找不到相关", "找不到该")
+
+
+def _is_refusal(text):
+    """回答是否为“没找到”类拒答（短文本且含拒答词，允许带引用编号）。"""
+    s = (text or "").strip()
+    return len(s) <= 160 and any(k in s for k in _REFUSAL_MARKS)
+
+
+def _strong_evidence(question, chunks, threshold=0.6):
+    """问题关键词在某个片段中的覆盖率 ≥ threshold 且该片段含数字时，返回该片段下标；否则返回 None。
+    用于识别“片段里明明有答案，小模型却误拒答”的情况，作为重试一次的依据。"""
+    qt = tokenize(question)
+    if len(qt) < 3 or not chunks:
+        return None
+    best, best_i = 0.0, -1
+    for i, c in enumerate(chunks):
+        text = (c.get("heading") or "") + "\n" + (c.get("text") or "")
+        tt = tokenize(text)
+        if not tt:
+            continue
+        cov = len(qt & tt) / len(qt)
+        if cov > best:
+            best, best_i = cov, i
+    if best_i >= 0 and best >= threshold and re.search(r"\d", chunks[best_i].get("text") or ""):
+        return best_i
+    return None
+
+
+def _fixed_answer(question, top, long_answer=False, strict=False):
     with _ollama_lock:
         unload_if_loaded(EMBED_MODEL)
-        r = post("/api/chat", {"model": CHAT_MODEL, "messages": build_messages(question, top, long_answer=long_answer),
+        r = post("/api/chat", {"model": CHAT_MODEL,
+                               "messages": build_messages(question, top, long_answer=long_answer, strict=strict),
                                "stream": False, "think": False, "keep_alive": KEEP_ALIVE, "options": CHAT_OPTIONS})
     if "error" in r:
         raise RuntimeError(str(r["error"]))
@@ -1496,12 +1536,19 @@ def agent_stream(question, top_k=None, max_rounds=4, history=None):
             if not q:
                 return "错误：query 不能为空", "参数缺失"
             q2 = rewrite_query(q, hist)
-            top = retrieve(q2, top_k, scope=scope or None)
+            # 小模型有时会凭空给出无关 scope（如问“食堂补贴”却限定“差旅”），导致漏召回；
+            # 只有 scope 确实出现在查询里才生效，否则忽略。
+            scope_ok = _scope_ok(scope, q2)
+            top = retrieve(q2, top_k, scope=scope if scope_ok else None)
             if not top:
-                return "（没有在 scope=%s 限定的文档中找到相关片段，可去掉 scope 再试）" % scope, "召回 0 个片段"
+                if scope_ok:
+                    return "（没有在 scope=%s 限定的文档中找到相关片段，可去掉 scope 再试）" % scope, "召回 0 个片段"
+                return "（没有找到相关片段）", "召回 0 个片段"
             note = "召回 %d 个片段" % len(top)
             if q2 != q:
                 note += "（已结合上文补全查询）"
+            if scope and not scope_ok:
+                note += "（scope 与问题无关，已忽略）"
             return add_sources(top), note
         if name == "list_files":
             info = db_info()
@@ -1633,6 +1680,21 @@ def agent_stream(question, top_k=None, max_rounds=4, history=None):
 
     fixed, fixes = fix_citations(answer, sources)
     fixed = tidy_answer(fixed)
+    if _is_refusal(fixed) and sources:
+        idx = _strong_evidence(question, sources)
+        if idx is not None:
+            # 片段里明显有答案却拒答：用更严格的提示再生成一次，成功则替换
+            yield {"type": "status", "message": "片段中已有直接相关内容，正在重新提取答案…"}
+            retry_ok = False
+            try:
+                ans2 = _fixed_answer(question, sources[:max(top_k, 3)], long_answer=long_answer, strict=True)
+                if ans2 and not _is_refusal(ans2):
+                    fixed, fixes = fix_citations(ans2, sources)
+                    fixed = tidy_answer(fixed)
+                    retry_ok = True
+            except Exception:
+                pass
+            audit("refusal_retry", question=question[:200], chunk=idx + 1, ok=retry_ok)
     hint = _refusal_hint(fixed)
     if sources:
         yield {"type": "sources", "sources": _source_dicts(sources), "elapsed": round(time.time() - t0, 1)}
