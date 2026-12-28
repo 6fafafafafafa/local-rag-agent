@@ -84,19 +84,37 @@ def selftest():
                 log("parser %s: MISSING %s" % (mod, e))
         log("html:", webui.HTML_PATH, os.path.exists(webui.HTML_PATH))
         srv, port = webui.start_server(0, info.get("dir") or rag.CONFIG.get("default_dir") or r"D:\dataindex")
+        import urllib.error
         import urllib.request
         op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with op.open("http://127.0.0.1:%d/api/status" % port, timeout=15) as r:
+        auth = {"X-RAG-Token": webui.TOKEN}
+        req = urllib.request.Request("http://127.0.0.1:%d/api/status" % port, headers=auth)
+        with op.open(req, timeout=15) as r:
             st = json.loads(r.read().decode("utf-8"))
         log("http_status:", st.get("docs"), st.get("chunks"), st.get("dir"))
         log("ollama:", st.get("ollama", {}).get("ok"), "missing:", st.get("ollama", {}).get("missing"))
         log("pending_changes:", st.get("pending", {}).get("total"))
-        with op.open("http://127.0.0.1:%d/api/config" % port, timeout=15) as r:
+        req = urllib.request.Request("http://127.0.0.1:%d/api/config" % port, headers=auth)
+        with op.open(req, timeout=15) as r:
             cg = json.loads(r.read().decode("utf-8"))
         log("config_api:", "config" in cg, "keys:", len(cg.get("config", {})))
-        with op.open("http://127.0.0.1:%d/api/index/status" % port, timeout=15) as r:
+        req = urllib.request.Request("http://127.0.0.1:%d/api/index/status" % port, headers=auth)
+        with op.open(req, timeout=15) as r:
             jb = json.loads(r.read().decode("utf-8"))
         log("index_job_api:", jb.get("stage"), "running:", jb.get("running"))
+        req = urllib.request.Request("http://127.0.0.1:%d/api/sessions" % port, headers=auth)
+        with op.open(req, timeout=15) as r:
+            ss = json.loads(r.read().decode("utf-8"))
+        log("session_api:", ss.get("ok"), "count:", len(ss.get("sessions", [])))
+        req = urllib.request.Request("http://127.0.0.1:%d/api/docs" % port, headers=auth)
+        with op.open(req, timeout=15) as r:
+            dd = json.loads(r.read().decode("utf-8"))
+        log("docs_api:", dd.get("ok"), "count:", len(dd.get("docs", [])))
+        try:
+            op.open("http://127.0.0.1:%d/api/status" % port, timeout=15)
+            log("auth_guard: FAIL (no token accepted)")
+        except urllib.error.HTTPError as e:
+            log("auth_guard:", "OK" if e.code == 401 else ("unexpected %s" % e.code))
         srv.shutdown()
         m = rag.get_mcp()
         log("mcp_servers:", [s.name for s in m.servers], "errors:", m.errors)

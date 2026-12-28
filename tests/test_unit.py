@@ -466,5 +466,212 @@ class McpClientTest(unittest.TestCase):
         self.assertFalse(srv.alive())
 
 
+class SecurityTest(unittest.TestCase):
+    def test_ignore_patterns(self):
+        from ragcore import security
+        pats = security.parse_patterns(security.DEFAULT_IGNORE_PATTERNS)
+        for n in ("server.key", "cert.pem", ".env", ".env.local", "id_rsa", "db_password.txt", "my_secret.json"):
+            self.assertTrue(security.is_ignored(n, pats), n)
+        for n in ("员工手册.md", "差旅制度.docx", "保密协议.txt"):
+            self.assertFalse(security.is_ignored(n, pats), n)
+        self.assertFalse(security.is_ignored("a.key", []))
+
+    def test_mask_text(self):
+        from ragcore import security
+        s = security.mask_text("我的手机 13812345678，身份证 440105199001011234，token github_pat_ABCdef123456，password=abc123")
+        self.assertNotIn("13812345678", s)
+        self.assertNotIn("440105199001011234", s)
+        self.assertNotIn("github_pat_ABCdef123456", s)
+        self.assertNotIn("abc123", s)
+        self.assertIn("password=***", s)
+        self.assertEqual(security.mask_text("普通问题：住宿标准是多少？"), "普通问题：住宿标准是多少？")
+
+    def test_audit_rotation(self):
+        from ragcore import security
+        d = tempfile.mkdtemp(dir=_TMP)
+        for i in range(6):
+            security.audit_write(d, "ask", {"question": "问题 %d 13800001111" % i}, enabled=True, mask=True, max_bytes=300)
+        files = os.listdir(d)
+        self.assertIn("audit.log", files)
+        self.assertIn("audit.log.1", files)
+        with open(os.path.join(d, "audit.log"), "r", encoding="utf-8") as f:
+            tail = f.read()
+        self.assertNotIn("13800001111", tail)
+        self.assertIn("***", tail)
+        security.audit_write(d, "ask", {"question": "x"}, enabled=False, mask=True, max_bytes=300)
+
+
+class StoreTest(unittest.TestCase):
+    def test_migrate_legacy_schema(self):
+        import sqlite3
+        from ragcore import store
+        db = os.path.join(_TMP, "legacy.db")
+        if os.path.exists(db):
+            os.remove(db)
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE NOT NULL, mtime REAL, sha TEXT, chunk_count INTEGER DEFAULT 0)")
+        con.execute("CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id INTEGER NOT NULL, seq INTEGER NOT NULL, heading TEXT, text TEXT NOT NULL, vec BLOB NOT NULL)")
+        con.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+        con.execute("INSERT INTO docs(path, mtime, sha, chunk_count) VALUES('a.md', 1.0, 's', 0)")
+        con.commit()
+        con.close()
+        c2 = store.connect(db)
+        cols = [r[1] for r in c2.execute("PRAGMA table_info(docs)")]
+        self.assertIn("size", cols)
+        self.assertEqual(c2.execute("PRAGMA user_version").fetchone()[0], store.SCHEMA_VERSION)
+        tables = {r[0] for r in c2.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        self.assertTrue({"sessions", "messages"} <= tables)
+        c2.close()
+        # 再次打开不会重复迁移/报错
+        c3 = store.connect(db)
+        self.assertEqual(c3.execute("SELECT COUNT(*) FROM docs").fetchone()[0], 1)
+        c3.close()
+
+
+class IndexMaintenanceTest(unittest.TestCase):
+    def setUp(self):
+        self._old_db = rag.DB_PATH
+        self._old_embed = rag.embed
+        self._old_unload = rag.unload
+        self.db = os.path.join(_TMP, "maint_%s.db" % self._testMethodName)
+        if os.path.exists(self.db):
+            os.remove(self.db)
+        rag.DB_PATH = self.db
+        rag.embed = _fake_embed
+        rag.unload = lambda m: None
+        rag.clear_cache()
+        self.docs = tempfile.mkdtemp(dir=_TMP)
+
+    def tearDown(self):
+        rag.DB_PATH = self._old_db
+        rag.embed = self._old_embed
+        rag.unload = self._old_unload
+        rag.clear_cache()
+
+    def _write(self, name, text):
+        p = os.path.join(self.docs, name)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        return p
+
+    def test_ignore_and_fast_skip(self):
+        self._write("a.md", "# 制度\n\n## 住宿\n\n一线城市每晚上限 650 元。")
+        self._write("server.key", "SECRET KEY MATERIAL")
+        res = rag.index_dir(self.docs, log=lambda m: None)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["added"], 1)
+        self.assertEqual([os.path.basename(p) for p in rag.db_info()["docs"]], ["a.md"])
+
+        # 未变化的文件走 mtime/size 快速路径，不再读取内容计算 SHA1
+        orig = rag.sha1_file
+
+        def _boom(path):
+            raise AssertionError("unchanged file should not be hashed: " + path)
+
+        rag.sha1_file = _boom
+        try:
+            res = rag.index_dir(self.docs, log=lambda m: None)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["added"], 0)
+        finally:
+            rag.sha1_file = orig
+
+    def test_reindex_and_remove_single_file(self):
+        p = self._write("a.md", "# 制度\n\n## 住宿\n\n一线城市每晚上限 650 元。")
+        self._write("b.md", "# 流程\n\n## 报销\n\n出差结束后 25 个自然日内提交。")
+        rag.index_dir(self.docs, log=lambda m: None)
+        hits = rag.retrieve("住宿上限", k=3)
+        self.assertTrue(hits)
+        self.assertEqual(len(rag.db_info()["docs"]), 2)
+
+        # 修改 a.md 后单文件重索引：只更新这一个文件，b.md 保持不动
+        self._write("a.md", "# 制度\n\n## 住宿\n\n一线城市每晚上限 800 元。")
+        res = rag.reindex_file(p)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["chunks"], 1)
+        self.assertEqual(rag.pending_changes()["total"], 0)
+        hits = rag.retrieve("住宿上限 800", k=3)
+        self.assertTrue(any("800" in h["text"] for h in hits))
+
+        # 移除 b.md：知识库剩 1 个文件，磁盘文件仍在
+        b = os.path.join(self.docs, "b.md")
+        res = rag.remove_doc("b.md")   # 支持用唯一文件名
+        self.assertTrue(res["ok"], res)
+        self.assertEqual([os.path.basename(x) for x in rag.db_info()["docs"]], ["a.md"])
+        self.assertTrue(os.path.exists(b))
+        self.assertFalse(rag.remove_doc("not-exist.md")["ok"])
+        self.assertTrue(rag.pending_changes()["added"] >= 1)   # b.md 仍在磁盘，提示可重新索引
+
+    def test_reindex_rejects_ignored_or_unknown(self):
+        p = self._write("secret.key", "abc")
+        self.assertFalse(rag.reindex_file(p)["ok"])
+        self.assertFalse(rag.reindex_file(os.path.join(self.docs, "nope.md"))["ok"])
+
+
+class SessionTest(unittest.TestCase):
+    def test_session_crud(self):
+        from ragcore import sessions
+        db = os.path.join(_TMP, "sess_%s.db" % self._testMethodName)
+        if os.path.exists(db):
+            os.remove(db)
+        s = sessions.create_session(db)
+        self.assertEqual(s["title"], "新对话")
+        self.assertTrue(sessions.add_message(db, s["id"], "user", "一线城市住宿标准是多少？"))
+        self.assertTrue(sessions.add_message(db, s["id"], "assistant", "650 元 [1]。", [{"n": 1, "file": "a.md"}]))
+        got = sessions.get_session(db, s["id"])
+        self.assertEqual(len(got["messages"]), 2)
+        self.assertEqual(got["title"], "一线城市住宿标准是多少？")
+        self.assertEqual(got["messages"][1]["sources"][0]["file"], "a.md")
+        sessions.rename_session(db, s["id"], "住宿标准")
+        self.assertEqual(sessions.get_session(db, s["id"])["title"], "住宿标准")
+        lst = sessions.list_sessions(db)
+        self.assertEqual(len(lst), 1)
+        self.assertEqual(lst[0]["messages"], 2)
+        sessions.delete_session(db, s["id"])
+        self.assertIsNone(sessions.get_session(db, s["id"]))
+        self.assertEqual(sessions.list_sessions(db), [])
+        self.assertFalse(sessions.add_message(db, 9999, "user", "x"))
+
+
+class WebSecurityTest(unittest.TestCase):
+    def test_api_token_and_origin_guard(self):
+        import urllib.error
+        import urllib.request
+        import webui
+        srv, port = webui.start_server(0, None)
+        base = "http://127.0.0.1:%d" % port
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        tok = webui.TOKEN
+        try:
+            with op.open(base + "/", timeout=10) as r:
+                html = r.read().decode("utf-8")
+            self.assertIn(tok, html)
+            self.assertNotIn("__RAG_TOKEN__", html)
+
+            def call(path, data=None, headers=None):
+                h = dict(headers or {})
+                body = None
+                if data is not None:
+                    body = json.dumps(data).encode("utf-8")
+                    h.setdefault("Content-Type", "application/json")
+                req = urllib.request.Request(base + path, data=body, headers=h)
+                try:
+                    with op.open(req, timeout=10) as r:
+                        return r.status, json.loads(r.read().decode("utf-8"))
+                except urllib.error.HTTPError as e:
+                    return e.code, {}
+
+            self.assertEqual(call("/api/status")[0], 401)
+            self.assertEqual(call("/api/status", headers={"X-RAG-Token": "wrong"})[0], 401)
+            self.assertEqual(call("/api/status", headers={"X-RAG-Token": tok})[0], 200)
+            self.assertEqual(call("/api/sessions", {"action": "create"}, {"X-RAG-Token": tok, "Origin": "http://evil.example"})[0], 403)
+            code, res = call("/api/sessions", {"action": "create"}, {"X-RAG-Token": tok, "Origin": base})
+            self.assertEqual(code, 200)
+            sid = res["session"]["id"]
+            self.assertEqual(call("/api/sessions", {"action": "delete", "id": sid}, {"X-RAG-Token": tok})[0], 200)
+        finally:
+            srv.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

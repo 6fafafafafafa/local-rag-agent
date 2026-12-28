@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """通过 Web 服务的 /api/ask 接口跑一组回归问题，打印答案与首条来源（用于改完代码后的快速验证）。"""
 import json
+import os
 import sys
 import urllib.request
 
@@ -9,8 +10,26 @@ try:
 except Exception:
     pass
 
-URL = "http://127.0.0.1:7860/api/ask"
+BASE = os.environ.get("RAG_WEB_URL") or "http://127.0.0.1:7860"
+URL = BASE.rstrip("/") + "/api/ask"
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOKEN_FILE = os.path.join(HERE, "logs", "webui.token")
+
+
+def _token():
+    """读取本地 API 令牌：优先环境变量 RAG_WEB_TOKEN，其次 webui 启动时写入的 logs/webui.token。"""
+    tok = os.environ.get("RAG_WEB_TOKEN")
+    if tok:
+        return tok
+    try:
+        with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+TOKEN = _token()
 
 QUESTIONS = [
     "每个城市出差住宿每晚上限是多少？",
@@ -24,8 +43,11 @@ QUESTIONS = [
 
 
 def ask(q):
-    req = urllib.request.Request(URL, data=json.dumps({"question": q, "mode": "ask"}).encode("utf-8"),
-                                 headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if TOKEN:
+        headers["X-RAG-Token"] = TOKEN
+    req = urllib.request.Request(URL, data=json.dumps({"question": q, "mode": "ask", "save": False}).encode("utf-8"),
+                                 headers=headers)
     final, top = None, None
     with opener.open(req, timeout=600) as resp:
         for raw in resp:

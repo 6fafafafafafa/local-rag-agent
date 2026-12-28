@@ -17,7 +17,12 @@
 - **可视化配置**：界面右上角“设置”面板可改模型、召回数、分块、生成参数、预算、提示词等，保存即热生效（写入 `config.json`）；也可直接编辑文件；“打开目录”按钮直接在文件管理器中打开当前资料文件夹
 - **后台索引**：重建索引 / 更换目录在后台执行，带进度条与日志，可随时取消（取消不改动知识库）
 - **状态自检**：顶栏提示 Ollama 是否可用 / 缺少哪些模型、磁盘资料是否有新增修改删除；CLI 提供 `doctor`（配置/索引/Ollama/MCP 体检）与 `pending`（待索引变化清单）
-- **审计日志**：提问、工具调用、索引操作写入 `logs/audit.log`（JSONL）
+- **审计日志**：提问、工具调用、索引操作写入 `logs/audit.log`（JSONL）；超过 `audit_max_bytes` 自动轮转为 `audit.log.1`；`audit_mask` 开启时对问题中的手机号、身份证号、常见 token、`password=xxx` 脱敏
+- **架构分层（`ragcore/`）**：`rag.py` 保留为兼容门面与业务编排层，解析/切块（`ragcore/parsing.py`）、SQLite 存储与 schema 迁移（`ragcore/store.py`）、安全辅助（`ragcore/security.py`）、会话持久化（`ragcore/sessions.py`）拆为独立模块；索引任务启动时对分块参数取配置快照，运行中改设置不会造成同一批文档两套切块参数
+- **性能优化**：增量索引按 mtime + size 快速跳过未变化文件（不再每次重读全文算 SHA1）；片段向量与词项倒排表常驻内存（索引变化自动失效），关键词召回走倒排候选、余弦用 `math.sumprod` 加速；查询向量 LRU 缓存；数据库 schema 用 `PRAGMA user_version` 管理并自动迁移
+- **安全与权限**：本地 HTTP 接口启用令牌校验（启动时生成、注入页面、写入 `logs/webui.token`，`/api/*` 需带 `X-RAG-Token`），POST 校验 `Origin` 防跨站调用；`ignore_patterns` 敏感文件忽略规则（默认忽略 `*.key` `*.pem` `.env*` `id_rsa*` `*secret*` `*password*` 等，可留空关闭）；审计日志脱敏与轮转
+- **会话持久化**：每次提问自动保存到 `rag.db`（`sessions` / `messages` 表），顶栏“历史对话”可查看、继续、删除旧会话，首条问题自动作为标题；会话记录含来源片段
+- **文件维护**：顶栏“文件”面板列出已索引文件，可打开、单文件重索引（只重新解析并向量化该文件）、从知识库移除（不删磁盘文件）；CLI 提供 `remove` / `reindex`；支持导出 Markdown（“导出 MD”）
 
 ## 环境要求
 
@@ -40,6 +45,8 @@ python rag.py search "试用期"     # 只检索不生成
 python rag.py list               # 查看已索引文件
 python rag.py pending            # 查看待索引的新增/修改/删除文件
 python rag.py doctor             # 体检：配置、索引、Ollama、MCP 工具
+python rag.py reindex "D:\dataindex\差旅报销标准.txt"   # 只重新索引单个文件
+python rag.py remove "差旅报销标准.txt"                 # 从知识库移除（不删磁盘文件）
 
 # 3. 网页版界面（http://127.0.0.1:7860）
 python webui.py --open
@@ -89,6 +96,11 @@ python -m PyInstaller --noconfirm --onefile --name mcp_runner ^
 | `route_mode` | `hybrid` | 边界问题分流：`hybrid`（规则 + 检索相似度）/ `rules`（纯规则）/ `model`（小模型二选一） |
 | `route_sim_threshold` | `0.52` | hybrid 模式下，问题与资料库最相似片段的向量相似度达到该值才走检索（0.3~0.9） |
 | `route_extra_doc_words` / `route_extra_chat_words` | 空 | 逗号分隔的自定义关键词：命中前者强制按资料问题检索，命中后者强制走通用对话（后者优先） |
+| `ignore_patterns` | 见说明 | 逗号分隔的文件名通配符（不区分大小写），命中的文件不索引；默认 `*.key,*.pem,*.p12,*.pfx,*.env,.env*,*.kdbx,*.keystore,id_rsa*,*secret*,*password*,*credential*`；留空表示不忽略任何文件 |
+| `audit_max_bytes` | `2000000` | `logs/audit.log` 超过该字节数时轮转为 `audit.log.1` 再新建 |
+| `audit_mask` | `true` | 审计日志写入前脱敏（手机号、身份证号、常见 token、`password=xxx` 等替换为 `***`） |
+
+> 本地接口鉴权：`webui.py` / 桌面版启动时会生成一次性访问令牌并写入 `logs/webui.token`，页面脚本自动带上 `X-RAG-Token`；直接调用 `/api/*`（如 `eval_web.py`、curl）需带 `X-RAG-Token: <令牌>` 或 `?token=<令牌>`，也可用环境变量 `RAG_WEB_TOKEN` 固定令牌。
 
 ## MCP 工具配置（mcp_servers.json）
 
@@ -108,7 +120,7 @@ python -m PyInstaller --noconfirm --onefile --name mcp_runner ^
 ## 测试与评测
 
 ```bash
-# 离线单元测试（不依赖 Ollama，22 项；CI 也会跑）
+# 离线单元测试（不依赖 Ollama，38 项；CI 也会跑）
 python -m unittest discover -s tests -v
 
 # 自动评测（需 Ollama 已启动且已建好索引）：60 题，覆盖事实/多跳/拒答/闲聊通用/工具/路由/多轮
@@ -116,7 +128,7 @@ python eval_auto.py
 python eval_auto.py --type tool --json eval_report.json
 python eval_auto.py --only f01,r01,u02
 
-# 网页接口回归（需先启动 webui.py）
+# 网页接口回归（需先启动 webui.py；脚本会自动读取 logs/webui.token，或用环境变量 RAG_WEB_TOKEN / RAG_WEB_URL）
 python eval_web.py
 ```
 
@@ -139,9 +151,13 @@ python eval_web.py
 ## 项目结构
 
 ```
-rag.py                核心库与 CLI：解析/分块/索引/检索/引用校验/Agent 循环/配置热加载/审计
-webui.py              网页服务（ThreadingHTTPServer）：状态、配置、后台索引任务、SSE 问答、打开文件、导出
-webui.html            前端单页（纯文本输出、工具轨迹、来源折叠、设置面板、索引进度条、多轮历史）
+rag.py                门面与 CLI：配置热加载、索引任务、检索、引用校验、Agent 循环、审计（兼容导出旧接口）
+ragcore/parsing.py    多格式解析与切块（txt/md/docx/pdf/xlsx/xls/pptx/csv/tsv/html/json…）
+ragcore/store.py      SQLite 存储、schema 版本迁移（PRAGMA user_version）、片段加载、文档查找
+ragcore/security.py   敏感文件忽略规则、审计日志脱敏与轮转
+ragcore/sessions.py   会话与消息持久化（sessions / messages 表）
+webui.py              网页服务（ThreadingHTTPServer）：令牌鉴权 + Origin 校验、状态、配置、后台索引任务、SSE 问答、会话/文件接口、打开文件、导出
+webui.html            前端单页（纯文本输出、工具轨迹、来源折叠、设置面板、索引进度条、多轮历史、历史对话、文件面板）
 app.py                桌面版入口（pywebview 窗口 + 内置本地服务）与 --selftest 自检
 mcp_client.py         纯标准库 MCP 客户端（stdio JSON-RPC）与多服务管理（超时重启重试）
 mcp_demo_server.py    MCP 示例服务：当前时间、员工查询
@@ -151,13 +167,14 @@ mcp_servers.json      MCP 服务列表
 config.json           运行配置（也可在界面“设置”里改，保存即生效）
 eval_set.json         自动评测题集（60 题）
 eval_auto.py          自动评测脚本（准确率 + 工具选择正确率）
-eval_web.py           /api/ask 回归问题脚本
+eval_web.py           /api/ask 回归问题脚本（自动携带本地令牌）
 tool_test.py          测试模型是否会发起 tool_calls
 ground_truth.json     示例资料库的答案事实（评测用）
-tests/test_unit.py    离线单元测试
+tests/test_unit.py    离线单元测试（38 项：配置、解析、预算、引用、索引维护、安全、会话、Web 鉴权）
 sample_docs/          示例资料（RAG 笔记、报销制度、入职指南等）
 gen_corpus.py         生成测试语料脚本
 logs/audit.log        审计日志（运行后生成，已 gitignore）
+logs/webui.token      本次启动的本地 API 令牌（运行后生成，已 gitignore）
 ```
 
 ## 已知限制
@@ -167,5 +184,7 @@ logs/audit.log        审计日志（运行后生成，已 gitignore）
 - 资料新增或修改后需手动点击“重建索引”（顶栏会提示“有 N 个文件变化”，增量更新只处理变化的文件）
 - 同一时间索引对应一组目录；更换目录列表后，不在列表中的旧文件会从知识库移除（磁盘文件不受影响）
 - 4GB 显存下建议使用 4B 级小模型与 `num_ctx=4096`
+- 前端仍是单文件 `webui.html`（原生 JS，未拆成 ES Module，避免引入构建链与打包风险）；后端已拆分为 `ragcore/` 模块
+- 关键词召回使用内存倒排索引而非 SQLite FTS5（当前中文分词为二元组，自建倒排更契合）；资料规模到数万片段时内存占用会随向量与词项表线性增长
 - 修改 `embed_model`、`chunk_size`、`chunk_overlap` 后需要删除 `rag.db` 重新索引才能完全生效
 - 开发中的改动在 `dev` 分支，`main` 为稳定版

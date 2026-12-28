@@ -1,5 +1,33 @@
 # 更新日志
 
+## dev 分支（2026-12-29）
+
+### 架构拆分
+- 新增 `ragcore/` 包：`parsing.py`（多格式解析、分节、切块、SHA1）、`store.py`（SQLite 连接、schema 迁移、目录/元信息、片段加载、文档查找与删除）、`security.py`（敏感文件忽略、审计脱敏与轮转）、`sessions.py`（会话持久化）；`rag.py` 保留为兼容门面与业务编排层，旧接口与调用方无需改动
+- **配置快照消除竞态**：`index_dir()` / `reindex_file()` 启动时快照分块参数（`chunk_size` / `chunk_overlap`），索引运行中在设置面板改参数不会让同一批文档出现两套切块
+- **数据库 schema 版本化**：`PRAGMA user_version`（当前 v2），启动时自动迁移旧库（`docs` 增加 `size` 列、新增 `sessions` / `messages` 表）；已是最新版本时不再执行 DDL
+
+### 性能
+- **增量索引快速路径**：按 `mtime` + `size` 判断未变化文件，直接跳过，不再每次读取全文计算 SHA1；仅时间戳/大小记录缺失但内容未变时补记元数据
+- **内存索引缓存**：片段向量、词项集合、向量模长与 `token -> 片段下标` 倒排表常驻内存；索引内容签名（片段数 / 最大 id / 文档数 / 索引时间）变化后自动失效；关键词召回只扫描倒排候选片段
+- 余弦相似度改用 `math.sumprod`（Python 3.12+，带旧版本回退）；查询向量 LRU 缓存继续复用
+
+### 安全与权限
+- **本地 API 令牌**：`webui.py` / 桌面版启动时生成一次性令牌，注入页面并写入 `logs/webui.token`；所有 `/api/*` 需带 `X-RAG-Token` 请求头（或 `?token=`），可用 `RAG_WEB_TOKEN` 环境变量固定；`eval_web.py` 自动读取令牌
+- **跨站防护**：POST 请求若带 `Origin`，必须与本地服务 `Host` 一致（或 `null`），否则返回 403
+- **敏感文件忽略规则**：新增 `ignore_patterns`（默认忽略 `*.key` `*.pem` `*.p12` `*.pfx` `.env*` `*.kdbx` `id_rsa*` `*secret*` `*password*` `*credential*`），索引扫描与待变化检测均生效；留空表示不忽略
+- **审计日志脱敏与轮转**：新增 `audit_mask`（默认开，手机号/身份证号/常见 token/`password=xxx` 替换为 `***`）与 `audit_max_bytes`（默认 2MB，超出轮转为 `audit.log.1`）
+
+### 功能扩展
+- **会话持久化**：`rag.db` 新增 `sessions` / `messages` 表；Web 提问自动保存用户问题、回答与来源片段，首条问题作为会话标题；顶栏“历史对话”可打开、继续、删除旧会话；接口 `GET /api/sessions`、`GET /api/session?id=`、`POST /api/sessions`（create / rename / delete）
+- **文件维护**：顶栏“文件”面板列出已索引文件（打开 / 单文件重索引 / 移除）；新增 `rag.remove_doc()`、`rag.reindex_file()`、`rag.list_docs()`、CLI `remove` / `reindex`、接口 `GET /api/docs`、`POST /api/doc/remove`、`POST /api/doc/reindex`
+- **导出 Markdown**：`/api/export` 支持 `format: "md"`，界面新增“导出 MD”按钮
+- 设置面板新增 3 个字段：`ignore_patterns`、`audit_max_bytes`、`audit_mask`（`config.json` 共 27 项）
+
+### 测试
+- 离线单元测试增至 38 项：新增敏感文件忽略、审计脱敏、审计轮转、旧库 schema 迁移、索引快速跳过（不重算 SHA1）、单文件重索引/移除、会话 CRUD、API 令牌与 Origin 校验
+- 桌面版 exe 已重新打包并更新 `--selftest`（增加会话/文件接口与鉴权校验）
+
 ## dev 分支（2026-12-28）
 
 ### 修复

@@ -31,6 +31,10 @@ import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 
 import mcp_client
+from ragcore import parsing as _parsing
+from ragcore import security as _security
+from ragcore import sessions as _sessions
+from ragcore import store as _store
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -70,6 +74,9 @@ DEFAULT_CONFIG = {
     "route_sim_threshold": 0.52,
     "route_extra_doc_words": "",
     "route_extra_chat_words": "",
+    "ignore_patterns": _security.DEFAULT_IGNORE_PATTERNS,
+    "audit_max_bytes": 2000000,
+    "audit_mask": True,
 }
 _INT_RANGES = {
     "top_k": (1, 20),
@@ -83,16 +90,17 @@ _INT_RANGES = {
     "history_budget_chars": (0, 5000),
     "long_answer_chars": (100, 4000),
     "mcp_timeout": (5, 300),
+    "audit_max_bytes": (10000, 100000000),
 }
 _FLOAT_RANGES = {"temperature": (0.0, 1.5), "route_sim_threshold": (0.3, 0.9)}
 _ROUTE_MODES = ("hybrid", "rules", "model")
 _STR_KEYS = ("chat_model", "embed_model", "default_dir", "keep_alive", "system_prompt",
              "agent_system_prompt", "chat_system_prompt", "route_mode",
-             "route_extra_doc_words", "route_extra_chat_words")
+             "route_extra_doc_words", "route_extra_chat_words", "ignore_patterns")
+_BOOL_KEYS = ("audit_log", "audit_mask")
+_ALLOW_EMPTY = ("ignore_patterns",)   # 允许显式留空（表示不忽略任何文件）
 _KEEP_ALIVE_RE = re.compile(r"^(-1|0|\d+[smh]?)$")
-SUPPORTED_EXT = {".md", ".markdown", ".txt", ".docx", ".pdf", ".xlsx", ".pptx",
-                 ".xls", ".csv", ".tsv", ".html", ".htm",
-                 ".json", ".log", ".yaml", ".yml", ".ini", ".xml", ".conf"}
+SUPPORTED_EXT = set(_parsing.SUPPORTED_EXT)
 
 
 def load_config():
@@ -104,7 +112,7 @@ def load_config():
                 user = json.load(f)
             if isinstance(user, dict):
                 for k, v in user.items():
-                    if k in cfg and v not in (None, ""):
+                    if k in cfg and (v not in (None, "") or k in _ALLOW_EMPTY):
                         cfg[k] = v
                 if any(k not in user for k in cfg):
                     try:
@@ -196,7 +204,7 @@ def validate_config(user):
                 errs.append("%s 需在 %s~%s 之间" % (k, lo, hi))
                 continue
             cfg[k] = fv
-        elif k == "audit_log":
+        elif k in _BOOL_KEYS:
             if isinstance(v, str):
                 cfg[k] = v.strip().lower() in ("1", "true", "yes", "on")
             else:
@@ -206,6 +214,8 @@ def validate_config(user):
             if k in ("system_prompt", "agent_system_prompt", "chat_system_prompt",
                      "route_extra_doc_words", "route_extra_chat_words"):
                 cfg[k] = str(v)
+            elif k == "ignore_patterns":
+                cfg[k] = str(v).strip()
             elif k == "route_mode":
                 if s.lower() not in _ROUTE_MODES:
                     errs.append("route_mode 只能是 hybrid / rules / model")
@@ -232,6 +242,7 @@ def apply_config(cfg):
     global KEEP_ALIVE, SEARCH_BUDGET_CHARS, TOOL_RESULT_CHARS, HISTORY_TURNS, HISTORY_BUDGET_CHARS
     global LONG_ANSWER_CHARS, MCP_TIMEOUT, AUDIT_LOG, SYSTEM_PROMPT, AGENT_SYSTEM_PROMPT, CHAT_SYSTEM_PROMPT
     global ROUTE_MODE, ROUTE_SIM_THRESHOLD, ROUTE_EXTRA_DOC_WORDS, ROUTE_EXTRA_CHAT_WORDS
+    global IGNORE_PATTERNS, AUDIT_MAX_BYTES, AUDIT_MASK
     CONFIG = dict(cfg)
     CHAT_MODEL = str(cfg["chat_model"])
     EMBED_MODEL = str(cfg["embed_model"])
@@ -257,6 +268,9 @@ def apply_config(cfg):
     ROUTE_SIM_THRESHOLD = float(cfg.get("route_sim_threshold", 0.52))
     ROUTE_EXTRA_DOC_WORDS = str(cfg.get("route_extra_doc_words") or "")
     ROUTE_EXTRA_CHAT_WORDS = str(cfg.get("route_extra_chat_words") or "")
+    IGNORE_PATTERNS = _security.parse_patterns(cfg.get("ignore_patterns", _security.DEFAULT_IGNORE_PATTERNS))
+    AUDIT_MAX_BYTES = int(cfg.get("audit_max_bytes", 2000000))
+    AUDIT_MASK = bool(cfg.get("audit_mask", True))
     _QV_CACHE.clear()
     del _QV_CACHE_ORDER[:]
 
@@ -403,58 +417,7 @@ def embed(texts, keep_alive="10m", evict_chat=False, progress=None, cancel=None)
     return out
 
 
-# ---------- 解析 ----------
-
-def _decode_text(raw):
-    """txt/md 解码：优先 UTF-8（含 BOM），失败再按 GB18030（兼容 GBK/GB2312）。"""
-    if raw.startswith(b"\xef\xbb\xbf"):
-        return raw.decode("utf-8-sig", "replace")
-    for enc in ("utf-8", "gb18030"):
-        try:
-            return raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", "replace")
-
-
-_BLOCK_TAGS = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
-               "section", "article", "table", "ul", "ol", "pre", "blockquote"}
-
-
-class _HTMLText(HTMLParser):
-    """把 HTML 转成纯文本：跳过 script/style，块级标签换行。"""
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.parts = []
-        self._skip = 0
-
-    def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style", "noscript"):
-            self._skip += 1
-        elif tag in _BLOCK_TAGS:
-            self.parts.append("\n")
-
-    def handle_endtag(self, tag):
-        if tag in ("script", "style", "noscript"):
-            if self._skip:
-                self._skip -= 1
-        elif tag in _BLOCK_TAGS:
-            self.parts.append("\n")
-
-    def handle_data(self, data):
-        if not self._skip and data:
-            self.parts.append(data)
-
-
-def _html_to_text(raw):
-    p = _HTMLText()
-    p.feed(raw)
-    text = "".join(p.parts)
-    text = re.sub(r"[ \t\r\f\v]+", " ", text)
-    text = re.sub(r"\n\s*\n+", "\n\n", text)
-    return text.strip()
-
+# ---------- 解析（实现见 ragcore/parsing.py，这里保留兼容门面） ----------
 
 _parse_error = ""
 
@@ -462,281 +425,46 @@ _parse_error = ""
 def read_text(path):
     """解析文件为纯文本；失败返回 None，原因写入 _parse_error。"""
     global _parse_error
-    _parse_error = ""
-    ext = os.path.splitext(path)[1].lower()
-    if ext in (".md", ".markdown", ".txt", ".json", ".log", ".yaml", ".yml", ".ini", ".xml", ".conf"):
-        with open(path, "rb") as f:
-            return _decode_text(f.read())
-    if ext in (".csv", ".tsv"):
-        with open(path, "rb") as f:
-            text = _decode_text(f.read())
-        return text.strip() or None
-    if ext in (".html", ".htm"):
-        with open(path, "rb") as f:
-            text = _html_to_text(_decode_text(f.read()))
-        if not text:
-            _parse_error = "HTML 中没有可提取的文字"
-            return None
-        return text
-    if ext == ".docx":
-        try:
-            with zipfile.ZipFile(path) as z:
-                xml = z.read("word/document.xml")
-            ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-            root = ET.fromstring(xml)
-            paras = []
-            for p in root.iter(ns + "p"):
-                t = "".join(n.text or "" for n in p.iter(ns + "t"))
-                if t.strip():
-                    paras.append(t.strip())
-            return "\n\n".join(paras) or None
-        except Exception as e:
-            _parse_error = "DOCX 解析失败（%s）" % type(e).__name__
-            return None
-    if ext == ".pdf":
-        try:
-            from pypdf import PdfReader
-        except ImportError:
-            _parse_error = "缺少 PDF 解析器 pypdf"
-            return None
-        try:
-            reader = PdfReader(path)
-            pages = [(pg.extract_text() or "").strip() for pg in reader.pages]
-        except Exception as e:
-            _parse_error = "PDF 解析失败（可能已加密或损坏：%s）" % type(e).__name__
-            return None
-        parts = []
-        for i, t in enumerate(pages, 1):
-            if t:
-                parts.append("## 第 %d 页\n\n%s" % (i, t))
-        if not parts:
-            _parse_error = "PDF 没有可提取的文字（可能是扫描件，需 OCR）"
-            return None
-        return "\n\n".join(parts)
-    if ext == ".xlsx":
-        try:
-            from openpyxl import load_workbook
-        except ImportError:
-            _parse_error = "缺少 Excel 解析器 openpyxl"
-            return None
-        try:
-            wb = load_workbook(path, read_only=True, data_only=True)
-        except Exception as e:
-            _parse_error = "XLSX 解析失败（%s）" % type(e).__name__
-            return None
-        parts = []
-        try:
-            for ws in wb.worksheets:
-                rows = []
-                for row in ws.iter_rows(values_only=True):
-                    cells = [str(c).strip() for c in row if c is not None and str(c).strip()]
-                    if cells:
-                        rows.append("\t".join(cells))
-                if rows:
-                    parts.append("## 工作表：%s\n\n%s" % (ws.title, "\n\n".join(rows)))
-        except Exception as e:
-            _parse_error = "XLSX 读取失败（%s）" % type(e).__name__
-            return None
-        finally:
-            try:
-                wb.close()
-            except Exception:
-                pass
-        if not parts:
-            _parse_error = "XLSX 是空文件"
-            return None
-        return "\n\n".join(parts)
-    if ext == ".xls":
-        try:
-            import xlrd
-        except ImportError:
-            _parse_error = "缺少旧版 Excel 解析器 xlrd（可 pip install xlrd，或把文件另存为 .xlsx）"
-            return None
-        try:
-            wb = xlrd.open_workbook(path)
-            parts = []
-            for sh in wb.sheets():
-                rows = []
-                for r in range(sh.nrows):
-                    cells = [str(v).strip() for v in sh.row_values(r) if str(v).strip()]
-                    if cells:
-                        rows.append("\t".join(cells))
-                if rows:
-                    parts.append("## 工作表：%s\n\n%s" % (sh.name, "\n\n".join(rows)))
-        except Exception as e:
-            _parse_error = "XLS 解析失败（%s）" % type(e).__name__
-            return None
-        if not parts:
-            _parse_error = "XLS 是空文件"
-            return None
-        return "\n\n".join(parts)
-    if ext == ".pptx":
-        try:
-            a = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
-            parts = []
-            with zipfile.ZipFile(path) as z:
-                slides = []
-                for n in z.namelist():
-                    m = re.match(r"ppt/slides/slide(\d+)\.xml$", n)
-                    if m:
-                        slides.append((int(m.group(1)), n))
-                for num, n in sorted(slides):
-                    root = ET.fromstring(z.read(n))
-                    paras = []
-                    for p in root.iter(a + "p"):
-                        t = "".join(x.text or "" for x in p.iter(a + "t"))
-                        if t.strip():
-                            paras.append(t.strip())
-                    if paras:
-                        parts.append("## 第 %d 页\n\n%s" % (num, "\n\n".join(paras)))
-        except Exception as e:
-            _parse_error = "PPTX 解析失败（%s）" % type(e).__name__
-            return None
-        if not parts:
-            _parse_error = "PPTX 中没有文字"
-            return None
-        return "\n\n".join(parts)
-    _parse_error = "不支持的文件类型"
-    return None
+    text = _parsing.read_text(path)
+    _parse_error = _parsing.parse_error
+    return text
 
 
-def split_sections(text):
-    """按 Markdown 标题切段，返回 [(标题路径, 正文)]。"""
-    sections = []
-    stack = []
-    buf = []
-
-    def flush():
-        body = "\n".join(buf).strip()
-        if body:
-            sections.append((" > ".join(t for _, t in stack), body))
-
-    for ln in text.splitlines():
-        m = re.match(r"^(#{1,6})\s+(.*)$", ln)
-        if m:
-            flush()
-            buf = []
-            lvl, title = len(m.group(1)), m.group(2).strip()
-            while stack and stack[-1][0] >= lvl:
-                stack.pop()
-            stack.append((lvl, title))
-        else:
-            buf.append(ln)
-    flush()
-    return sections
+split_sections = _parsing.split_sections
+sha1_file = _parsing.sha1_file
 
 
 def chunk_body(body, size=None, overlap=None):
-    """按段落切块，超长段落按句切，相邻块保留尾部重叠。"""
-    size = CHUNK_SIZE if size is None else size
-    overlap = CHUNK_OVERLAP if overlap is None else overlap
-    paras = [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
-    units = []
-    for p in paras:
-        if len(p) <= size:
-            units.append(p)
-        else:
-            buf = ""
-            for s in re.split(r"(?<=[。！？!?；;])", p):
-                s = s.strip()
-                if not s:
-                    continue
-                if len(buf) + len(s) <= size:
-                    buf += s
-                else:
-                    if buf:
-                        units.append(buf)
-                    buf = s
-            if buf:
-                units.append(buf)
-    chunks, cur = [], ""
-    for u in units:
-        if not cur:
-            cur = u
-        elif len(cur) + len(u) + 1 <= size:
-            cur = cur + "\n" + u
-        else:
-            chunks.append(cur)
-            tail = cur[-overlap:] if overlap and len(cur) > overlap else ""
-            cur = (tail + "\n" + u).strip() if tail else u
-    if cur:
-        chunks.append(cur)
-    return chunks
+    """按段落切块（默认参数取运行时配置，支持配置快照显式传入）。"""
+    return _parsing.chunk_body(body, CHUNK_SIZE if size is None else size,
+                               CHUNK_OVERLAP if overlap is None else overlap)
 
 
-def sha1_file(path):
-    h = hashlib.sha1()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
+def is_ignored(name):
+    """文件名是否命中敏感文件忽略规则（config.ignore_patterns）。"""
+    return _security.is_ignored(name, IGNORE_PATTERNS)
 
 
-# ---------- 存储 ----------
+# ---------- 存储（实现见 ragcore/store.py） ----------
 
 def connect():
-    con = sqlite3.connect(DB_PATH, timeout=30)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("""CREATE TABLE IF NOT EXISTS docs(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        path TEXT UNIQUE NOT NULL,
-        mtime REAL, sha TEXT, chunk_count INTEGER DEFAULT 0)""")
-    con.execute("""CREATE TABLE IF NOT EXISTS chunks(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        doc_id INTEGER NOT NULL, seq INTEGER NOT NULL,
-        heading TEXT, text TEXT NOT NULL, vec BLOB NOT NULL)""")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id)")
-    con.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
-    return con
+    return _store.connect(DB_PATH)
 
 
 def parse_dirs(directory):
-    """把目录参数解析成绝对路径列表：支持列表，或用 ; / ； / 换行 分隔的多个路径。"""
-    if isinstance(directory, (list, tuple)):
-        parts = [str(d) for d in directory]
-    else:
-        parts = re.split(r"[;；\n]+", str(directory or ""))
-    out = []
-    for p in parts:
-        p = p.strip().strip('"').strip("'").strip()
-        if p:
-            out.append(os.path.abspath(p))
-    return out
+    return _store.parse_dirs(directory)
 
 
 def set_meta(con, directory):
-    dirs = parse_dirs(directory)
-    con.execute("INSERT INTO meta(key, value) VALUES('index_dir', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", ("; ".join(dirs),))
-    con.execute("INSERT INTO meta(key, value) VALUES('index_dirs', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(dirs, ensure_ascii=False),))
-    con.execute("INSERT INTO meta(key, value) VALUES('indexed_at', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (time.strftime("%Y-%m-%d %H:%M:%S"),))
+    return _store.set_meta(con, directory)
 
 
 def db_info():
-    """返回知识库概况：索引目录（单个或多个）、索引时间、全部文件路径、片段数。"""
-    con = connect()
-    docs = [r[0] for r in con.execute("SELECT path FROM docs ORDER BY path")]
-    chunks = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-    meta = dict(con.execute("SELECT key, value FROM meta").fetchall())
-    directory = meta.get("index_dir", "")
-    dirs = []
-    if meta.get("index_dirs"):
-        try:
-            dirs = [d for d in json.loads(meta["index_dirs"]) if d]
-        except Exception:
-            dirs = []
-    if not dirs and directory:
-        dirs = parse_dirs(directory)
-    if not dirs and docs:
-        try:
-            dirs = [os.path.dirname(os.path.commonpath(docs))]
-        except ValueError:
-            dirs = []
-    if dirs:
-        directory = "; ".join(dirs)
-    return {"dir": directory, "dirs": dirs, "indexed_at": meta.get("indexed_at", ""), "docs": docs, "chunks": chunks}
+    return _store.db_info(DB_PATH)
+
+
+def load_chunks(con):
+    return _store.load_chunks(con)
 
 
 def pending_changes(info=None, detail=False):
@@ -751,7 +479,7 @@ def pending_changes(info=None, detail=False):
         if not dirs:
             return empty
         con = connect()
-        stored = {p: m for p, m in con.execute("SELECT path, mtime FROM docs")}
+        stored = {p: (m, s) for p, m, s in con.execute("SELECT path, mtime, COALESCE(size, 0) FROM docs")}
         disk = set()
         for d in dirs:
             if not os.path.isdir(d):
@@ -759,14 +487,16 @@ def pending_changes(info=None, detail=False):
             for root, sub, names in os.walk(d):
                 sub[:] = [x for x in sub if not x.startswith(".") and x not in ("__pycache__", "node_modules")]
                 for n in names:
-                    if os.path.splitext(n)[1].lower() in SUPPORTED_EXT:
+                    if os.path.splitext(n)[1].lower() in SUPPORTED_EXT and not is_ignored(n):
                         disk.add(os.path.join(root, n))
         added = [p for p in disk if p not in stored]
         removed = [p for p in stored if p not in disk]
         modified = []
         for p in disk & set(stored):
             try:
-                if abs(os.path.getmtime(p) - (stored[p] or 0)) > 1:
+                st = os.stat(p)
+                old_m, old_s = stored[p]
+                if abs(st.st_mtime - (old_m or 0)) > 1 or (old_s and st.st_size != old_s):
                     modified.append(p)
             except OSError:
                 continue
@@ -856,17 +586,9 @@ def rel(path):
 
 
 def audit(event, **fields):
-    """追加一条 JSONL 审计日志到 logs/audit.log（受 config.audit_log 控制）。"""
-    if not AUDIT_LOG:
-        return
-    try:
-        os.makedirs(LOG_DIR, exist_ok=True)
-        rec = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "event": event}
-        rec.update(fields)
-        with open(os.path.join(LOG_DIR, "audit.log"), "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
+    """追加一条 JSONL 审计日志到 logs/audit.log（受 config.audit_log 控制；
+    超过 audit_max_bytes 自动轮转为 audit.log.1；audit_mask=True 时对问题/消息里的手机号、身份证、token 脱敏）。"""
+    _security.audit_write(LOG_DIR, event, fields, enabled=AUDIT_LOG, mask=AUDIT_MASK, max_bytes=AUDIT_MAX_BYTES)
 
 
 # ---------- 命令 ----------
@@ -902,6 +624,8 @@ def index_dir(directory, progress=None, cancel=None, log=print):
     if cancel is not None and cancel.is_set():
         result["cancelled"] = True
         return result
+    # 配置快照：任务启动后即使用户在设置面板改分块参数，本任务全程仍用启动时的值（避免同一批文档被两套参数切块）
+    snap_size, snap_overlap = CHUNK_SIZE, CHUNK_OVERLAP
 
     report("scan", 0, 1, "扫描文件…")
     con = connect()
@@ -910,11 +634,13 @@ def index_dir(directory, progress=None, cancel=None, log=print):
         for root, sub, names in os.walk(directory):
             sub[:] = sorted(d for d in sub if not d.startswith(".") and d not in ("__pycache__", "node_modules"))
             for n in sorted(names):
-                if os.path.splitext(n)[1].lower() in SUPPORTED_EXT:
+                if os.path.splitext(n)[1].lower() in SUPPORTED_EXT and not is_ignored(n):
                     files.append(os.path.join(root, n))
     files = sorted(set(files))
 
-    existing = {p: (did, sha) for p, did, sha in con.execute("SELECT path, id, sha FROM docs")}
+    existing = {p: (did, sha, mt, sz)
+                for p, did, sha, mt, sz in con.execute(
+                    "SELECT path, id, sha, mtime, COALESCE(size, 0) FROM docs")}
     seen, todo = set(), []
     for i, f in enumerate(files, 1):
         if cancel is not None and cancel.is_set():
@@ -923,14 +649,24 @@ def index_dir(directory, progress=None, cancel=None, log=print):
             return result
         report("scan", i, len(files), "检查文件 %d/%d" % (i, len(files)))
         seen.add(f)
-        sha = sha1_file(f)
-        if f in existing and existing[f][1] == sha:
+        try:
+            st = os.stat(f)
+            mtime, size = st.st_mtime, st.st_size
+        except OSError:
             continue
-        todo.append((f, sha))
+        old = existing.get(f)
+        # 快速路径：mtime 与 size 都没变（且旧记录有 size）→ 不读文件、不算 SHA1，直接跳过
+        if old and old[1] and old[3] and abs(mtime - (old[2] or 0)) <= 1 and size == old[3]:
+            continue
+        sha = sha1_file(f)
+        if old and old[1] == sha:
+            # 内容未变（只是时间戳/大小记录缺失或变动）：补记 mtime/size，后续扫描即可走快速路径
+            con.execute("UPDATE docs SET mtime=?, size=? WHERE id=?", (mtime, size, old[0]))
+            continue
+        todo.append((f, sha, mtime, size))
     for p in [p for p in existing if p not in seen]:
         did = existing[p][0]
-        con.execute("DELETE FROM chunks WHERE doc_id=?", (did,))
-        con.execute("DELETE FROM docs WHERE id=?", (did,))
+        _store.remove_doc(con, did)
         result["removed"] += 1
         say("移除: " + rel(p))
     if not todo:
@@ -943,7 +679,7 @@ def index_dir(directory, progress=None, cancel=None, log=print):
         return result
 
     items, parsed = [], {}
-    for i, (f, sha) in enumerate(todo, 1):
+    for i, (f, sha, mtime, size) in enumerate(todo, 1):
         if cancel is not None and cancel.is_set():
             con.rollback()
             result["cancelled"] = True
@@ -957,14 +693,15 @@ def index_dir(directory, progress=None, cancel=None, log=print):
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         n = 0
         for heading, body in split_sections(text):
-            for c in chunk_body(body):
+            for c in chunk_body(body, snap_size, snap_overlap):
                 items.append((f, sha, heading, c))
                 n += 1
-        parsed[f] = (sha, n)
+        parsed[f] = (sha, n, mtime, size)
         say("解析 %s: %d 个片段" % (rel(f), n))
     if not items:
         set_meta(con, dirs)
         con.commit()
+        clear_cache()
         report("done", 1, 1, "没有可索引的内容")
         say("没有可索引的内容。")
         result.update(ok=True, files=len(files),
@@ -990,16 +727,16 @@ def index_dir(directory, progress=None, cancel=None, log=print):
         return result
     say("向量化完成，用时 %.1fs，卸载 %s 释放显存" % (time.time() - t0, EMBED_MODEL))
 
-    for f, (sha, n) in parsed.items():
+    for f, (sha, n, mtime, size) in parsed.items():
         row = con.execute("SELECT id FROM docs WHERE path=?", (f,)).fetchone()
         if row:
             did = row[0]
             con.execute("DELETE FROM chunks WHERE doc_id=?", (did,))
-            con.execute("UPDATE docs SET mtime=?, sha=?, chunk_count=? WHERE id=?",
-                        (os.path.getmtime(f), sha, n, did))
+            con.execute("UPDATE docs SET mtime=?, sha=?, chunk_count=?, size=? WHERE id=?",
+                        (mtime, sha, n, size, did))
         else:
-            cur = con.execute("INSERT INTO docs(path, mtime, sha, chunk_count) VALUES(?,?,?,?)",
-                              (f, os.path.getmtime(f), sha, n))
+            cur = con.execute("INSERT INTO docs(path, mtime, sha, chunk_count, size) VALUES(?,?,?,?,?)",
+                              (f, mtime, sha, n, size))
             did = cur.lastrowid
         seq = 0
         for (ff, _, heading, text), vec in zip(items, vecs):
@@ -1011,6 +748,7 @@ def index_dir(directory, progress=None, cancel=None, log=print):
     con.commit()
     set_meta(con, dirs)
     con.commit()
+    clear_cache()
     total = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
     report("done", 1, 1, "索引完成：%d 个文件，共 %d 个片段" % (len(parsed), total))
     say("索引完成：%d 个文件，共 %d 个片段，库文件 %s" % (len(parsed), total, rel(DB_PATH)))
@@ -1057,6 +795,20 @@ def cmd_pending():
     print("\n运行 python rag.py index \"%s\" 可增量更新索引。" % (info["dir"] or "目录"))
 
 
+def cmd_remove(path):
+    res = remove_doc(path)
+    if not res.get("ok"):
+        sys.exit(res.get("error") or "移除失败")
+    print("已从知识库移除：%s（磁盘文件未删除）" % rel(res["path"]))
+
+
+def cmd_reindex(path):
+    res = reindex_file(path)
+    if not res.get("ok"):
+        sys.exit(res.get("error") or "重索引失败")
+    print("已重新索引：%s（%d 个片段）" % (rel(res["path"]), res["chunks"]))
+
+
 def cmd_doctor():
     """体检：配置文件、索引、待处理变化、Ollama 与模型、MCP 工具、审计日志。"""
     print("=== 本机资料检索 Agent 体检 ===")
@@ -1101,21 +853,15 @@ def cmd_doctor():
                               "已开启" if AUDIT_LOG else "已关闭（config.json 中 audit_log）"))
 
 
-def load_chunks(con):
-    rows = con.execute("""SELECT c.id, c.seq, c.heading, c.text, c.vec, d.path
-                          FROM chunks c JOIN docs d ON d.id = c.doc_id""").fetchall()
-    chunks = []
-    for cid, seq, heading, text, blob, path in rows:
-        a = array.array("f")
-        a.frombytes(blob)
-        chunks.append({"id": cid, "seq": seq, "heading": heading or "", "text": text, "vec": a, "path": path})
-    return chunks
-
-
 def cosine(a, b):
-    dot = sum(x * y for x, y in zip(a, b))
-    na = math.sqrt(sum(x * x for x in a))
-    nb = math.sqrt(sum(y * y for y in b))
+    if hasattr(math, "sumprod"):
+        dot = math.sumprod(a, b)
+        na = math.sqrt(math.sumprod(a, a))
+        nb = math.sqrt(math.sumprod(b, b))
+    else:
+        dot = sum(x * y for x, y in zip(a, b))
+        na = math.sqrt(sum(x * x for x in a))
+        nb = math.sqrt(sum(y * y for y in b))
     return dot / (na * nb) if na and nb else 0.0
 
 
@@ -1151,23 +897,82 @@ def _embed_query(query):
     return v
 
 
+# ---------- 内存索引缓存（向量 + 词项倒排） ----------
+# 每次提问不再从 SQLite 全量加载并重新分词：首次加载时预计算每段的词项集合、向量模长与
+# token -> 片段下标 的倒排表；索引内容签名变化（重建 / 重索引 / 删除）后自动失效。
+
+_CHUNK_CACHE = {"sig": None, "chunks": [], "inv": {}}
+_CHUNK_CACHE_LOCK = threading.Lock()
+
+
+def clear_cache():
+    """清空片段 / 倒排缓存（索引、单文件重索引或删除后调用）。"""
+    with _CHUNK_CACHE_LOCK:
+        _CHUNK_CACHE.update(sig=None, chunks=[], inv={})
+
+
+def _cached_index(con):
+    """返回 (chunks, inv)。chunks 每项带 _toks / _htoks / _norm 预计算字段；inv 为 token -> 片段下标列表。"""
+    sig = _store.chunks_sig(DB_PATH, con)
+    with _CHUNK_CACHE_LOCK:
+        if _CHUNK_CACHE["sig"] == sig and _CHUNK_CACHE["chunks"]:
+            return _CHUNK_CACHE["chunks"], _CHUNK_CACHE["inv"]
+    chunks = load_chunks(con)
+    inv = {}
+    use_sp = hasattr(math, "sumprod")
+    for i, c in enumerate(chunks):
+        toks = tokenize(c["heading"] + "\n" + c["text"])
+        c["_toks"] = toks
+        c["_htoks"] = tokenize(c["heading"] or "")
+        c["_norm"] = math.sqrt(math.sumprod(c["vec"], c["vec"]) if use_sp else sum(x * x for x in c["vec"]))
+        for t in toks:
+            inv.setdefault(t, []).append(i)
+    with _CHUNK_CACHE_LOCK:
+        _CHUNK_CACHE.update(sig=sig, chunks=chunks, inv=inv)
+    return chunks, inv
+
+
+def _public_chunk(c):
+    return {k: v for k, v in c.items() if not k.startswith("_")}
+
+
 def retrieve(query, k=None, scope=None):
     k = TOP_K if k is None else k
     con = connect()
-    chunks = load_chunks(con)
+    chunks, inv = _cached_index(con)
     if scope:
         s = str(scope).strip().lower()
-        chunks = [c for c in chunks if s in c["path"].lower()]
-    if not chunks:
+        idxs = [i for i, c in enumerate(chunks) if s in c["path"].lower()]
+    else:
+        idxs = list(range(len(chunks)))
+    if not idxs:
         if scope:
             return []
         raise RuntimeError("索引为空，请先索引资料（python rag.py index 目录 或界面点“重建索引”）")
     qv = array.array("f", _embed_query(query))
-    for c in chunks:
-        c["vec_score"] = cosine(qv, c["vec"])
-        c["kw_score"] = kw_score(query, c["heading"], c["text"])
-    by_vec = sorted(range(len(chunks)), key=lambda i: (-chunks[i]["vec_score"], i))
-    by_kw = sorted(range(len(chunks)), key=lambda i: (-chunks[i]["kw_score"], -chunks[i]["vec_score"], i))
+    use_sp = hasattr(math, "sumprod")
+    qn = math.sqrt(math.sumprod(qv, qv) if use_sp else sum(x * x for x in qv))
+    qt = tokenize(query)
+    qnum = {t for t in qt if any(ch.isdigit() for ch in t)}
+    cand = set()
+    for t in qt:
+        cand.update(inv.get(t, ()))
+    vs, ks = {}, {}
+    for i in idxs:
+        c = chunks[i]
+        norm = c["_norm"]
+        if qn and norm:
+            dot = math.sumprod(qv, c["vec"]) if use_sp else sum(x * y for x, y in zip(qv, c["vec"]))
+            vs[i] = dot / (qn * norm)
+        else:
+            vs[i] = 0.0
+        if qt and i in cand:
+            hit = len(qt & c["_toks"])
+            ks[i] = (hit + 0.5 * len(qt & c["_htoks"]) + 0.5 * len(qnum & c["_toks"])) / len(qt)
+        else:
+            ks[i] = 0.0
+    by_vec = sorted(idxs, key=lambda i: (-vs[i], i))
+    by_kw = sorted(idxs, key=lambda i: (-ks[i], -vs[i], i))
     rrf = {}
     for r, i in enumerate(by_vec):
         rrf[i] = rrf.get(i, 0.0) + 1.0 / (60 + r + 1)
@@ -1176,10 +981,99 @@ def retrieve(query, k=None, scope=None):
     top = sorted(rrf, key=lambda i: -rrf[i])[:k]
     out = []
     for i in top:
-        c = dict(chunks[i])
+        c = _public_chunk(chunks[i])
+        c["vec_score"] = vs[i]
+        c["kw_score"] = ks[i]
         c["rrf"] = rrf[i]
         out.append(c)
     return out
+
+
+# ---------- 单文件维护：删除 / 重索引 ----------
+
+def list_docs():
+    """列出已索引文件（供界面“文件”面板使用）。"""
+    con = connect()
+    try:
+        rows = con.execute("SELECT path, chunk_count, mtime, COALESCE(size, 0) FROM docs ORDER BY path").fetchall()
+    finally:
+        con.close()
+    return [{"path": p, "file": rel(p), "chunks": n or 0, "mtime": m or 0, "size": s or 0}
+            for p, n, m, s in rows]
+
+
+def remove_doc(path):
+    """从知识库移除一个已索引文件（只删索引，不删磁盘文件）。返回 {ok, path} 或 {ok:False, error}。"""
+    con = connect()
+    try:
+        hit = _store.find_doc(con, path)
+        if not hit:
+            return {"ok": False, "error": "知识库里没有找到该文件：%s" % path}
+        did, p = hit
+        _store.remove_doc(con, did)
+        con.execute("INSERT INTO meta(key, value) VALUES('indexed_at', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (time.strftime("%Y-%m-%d %H:%M:%S"),))
+        con.commit()
+    finally:
+        con.close()
+    clear_cache()
+    audit("doc_remove", path=rel(p))
+    return {"ok": True, "path": p}
+
+
+def reindex_file(path, progress=None):
+    """重新解析并向量化单个文件，替换它在知识库中的片段（文件可以是新文件）。"""
+    raw = str(path or "").strip().strip('"')
+    if not raw:
+        return {"ok": False, "error": "缺少文件路径"}
+    f = os.path.abspath(raw)
+    if not os.path.isfile(f):
+        return {"ok": False, "error": "文件不存在：%s" % f}
+    if os.path.splitext(f)[1].lower() not in SUPPORTED_EXT:
+        return {"ok": False, "error": "不支持的文件类型：%s" % os.path.splitext(f)[1]}
+    if is_ignored(f):
+        return {"ok": False, "error": "该文件命中敏感文件忽略规则（config.ignore_patterns），不索引"}
+    text = read_text(f)
+    if text is None:
+        return {"ok": False, "error": _parse_error or "无法解析"}
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    snap_size, snap_overlap = CHUNK_SIZE, CHUNK_OVERLAP   # 配置快照
+    items = []
+    for heading, body in split_sections(text):
+        for c in chunk_body(body, snap_size, snap_overlap):
+            items.append((heading, c))
+    if not items:
+        return {"ok": False, "error": "没有可索引的内容"}
+    with _ollama_lock:
+        vecs = embed([t for _, t in items], evict_chat=True, progress=progress)
+        unload(EMBED_MODEL)
+    sha = sha1_file(f)
+    st = os.stat(f)
+    con = connect()
+    try:
+        row = con.execute("SELECT id FROM docs WHERE path=?", (f,)).fetchone()
+        if row:
+            did = row[0]
+            con.execute("DELETE FROM chunks WHERE doc_id=?", (did,))
+            con.execute("UPDATE docs SET mtime=?, sha=?, chunk_count=?, size=? WHERE id=?",
+                        (st.st_mtime, sha, len(items), st.st_size, did))
+        else:
+            cur = con.execute("INSERT INTO docs(path, mtime, sha, chunk_count, size) VALUES(?,?,?,?,?)",
+                              (f, st.st_mtime, sha, len(items), st.st_size))
+            did = cur.lastrowid
+        for seq, ((heading, text), vec) in enumerate(zip(items, vecs)):
+            con.execute("INSERT INTO chunks(doc_id, seq, heading, text, vec) VALUES(?,?,?,?,?)",
+                        (did, seq, heading, text, array.array("f", vec).tobytes()))
+        con.execute("INSERT INTO meta(key, value) VALUES('indexed_at', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (time.strftime("%Y-%m-%d %H:%M:%S"),))
+        con.commit()
+    finally:
+        con.close()
+    clear_cache()
+    audit("doc_reindex", path=rel(f), chunks=len(items))
+    return {"ok": True, "path": f, "chunks": len(items)}
 
 
 def clip_text(text, limit):
@@ -1535,7 +1429,7 @@ def classify_question(question, mode=None):
 def _route_top(query):
     """返回 (资料库中最相似片段的向量相似度, 相似度前 3 片段里的最高关键词得分)。"""
     con = connect()
-    chunks = load_chunks(con)
+    chunks, _inv = _cached_index(con)
     if not chunks:
         return 0.0, 0.0
     qv = array.array("f", _embed_query(query))
@@ -1991,6 +1885,10 @@ def main():
     p.add_argument("-k", type=int, default=None)
     sub.add_parser("list", help="列出已索引文件")
     sub.add_parser("pending", help="查看待索引的新增/修改/删除文件")
+    p = sub.add_parser("remove", help="从知识库移除某个文件（不删磁盘文件）")
+    p.add_argument("path")
+    p = sub.add_parser("reindex", help="重新解析并向量化单个文件")
+    p.add_argument("path")
     sub.add_parser("doctor", help="体检：配置、索引、Ollama、MCP 工具")
     args = ap.parse_args()
     if args.cmd == "index":
@@ -2003,6 +1901,10 @@ def main():
         cmd_list()
     elif args.cmd == "pending":
         cmd_pending()
+    elif args.cmd == "remove":
+        cmd_remove(args.path)
+    elif args.cmd == "reindex":
+        cmd_reindex(args.path)
     elif args.cmd == "doctor":
         cmd_doctor()
 

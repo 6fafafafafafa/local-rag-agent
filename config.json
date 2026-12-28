@@ -22,5 +22,8 @@
   "route_mode": "hybrid",
   "route_sim_threshold": 0.52,
   "route_extra_doc_words": "",
-  "route_extra_chat_words": ""
+  "route_extra_chat_words": "",
+  "ignore_patterns": "*.key,*.pem,*.p12,*.pfx,*.env,.env*,*.kdbx,*.keystore,id_rsa*,*secret*,*password*,*credential*",
+  "audit_max_bytes": 2000000,
+  "audit_mask": true
 }

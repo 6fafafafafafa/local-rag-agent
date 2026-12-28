@@ -12,7 +12,7 @@
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
   body { background: var(--bg); color: var(--fg); font: 14px/1.65 -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif; display: flex; flex-direction: column; }
-  header { display:flex; align-items:center; gap:12px; padding:10px 16px; border-bottom:1px solid var(--border); background: var(--card); }
+  header { display:flex; align-items:center; flex-wrap:wrap; gap:8px 12px; padding:10px 16px; border-bottom:1px solid var(--border); background: var(--card); }
   header h1 { font-size: 15px; font-weight: 600; margin: 0; }
   .pill { font-size: 12px; color: var(--muted); background: var(--soft); border-radius: 999px; padding: 2px 10px; max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .spacer { flex: 1; }
@@ -77,6 +77,12 @@
   .setrow .hint { font-size: 12px; color: var(--muted); }
   .setmsg { font-size: 12px; color: var(--muted); }
   .setmsg.err { color: #b91c1c; }
+  .srow, .drow { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--border); }
+  .srow:last-child, .drow:last-child { border-bottom: none; }
+  .sopen { flex: 1; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dname { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .srow button, .drow button { padding: 3px 9px; font-size: 12px; }
+  .empty2 { color: var(--muted); text-align: center; padding: 18px 0; font-size: 13px; }
 </style>
 </head>
 <body>
@@ -86,11 +92,14 @@
   <span class="pill" id="stat">加载中…</span>
   <span class="pill warnpill" id="pendpill" style="display:none" title="资料文件有变化，点“重建索引”更新知识库"></span>
   <span class="spacer"></span>
-  <button id="btnNew" title="清空当前对话与多轮上下文">新对话</button>
+  <button id="btnNew" title="清空当前对话与多轮上下文（下一条提问会新建会话）">新对话</button>
+  <button id="btnSessions" title="查看并继续历史对话（保存在 rag.db 中）">历史对话</button>
+  <button id="btnDocs" title="查看已索引文件：打开 / 单文件重索引 / 移除">文件</button>
   <button id="btnDir" title="更换要检索的文件夹">更换目录</button>
   <button id="btnOpenDir" title="在文件管理器中打开当前资料目录，方便往里放资料">打开目录</button>
   <button id="btnIndex" title="对当前索引目录做增量索引">重建索引</button>
   <button id="btnExport" title="把本次对话记录导出为 txt 文件">导出记录</button>
+  <button id="btnExportMd" title="把本次对话记录导出为 Markdown 文件">导出 MD</button>
   <button id="btnSettings" title="修改模型与检索参数（保存后立即生效）">设置</button>
 </header>
 <div id="banner" class="banner" style="display:none"></div>
@@ -126,13 +135,35 @@
     <div class="modalfoot"><span id="setmsg" class="setmsg"></span><span class="spacer"></span><button id="btnResetSet">恢复默认</button><button class="primary" id="btnSaveSet">保存并生效</button></div>
   </div>
 </div>
+<div id="smodal" class="modal" style="display:none">
+  <div class="modalbox" style="width:min(620px,94vw)">
+    <div class="modalhead"><b>历史对话</b><span class="spacer"></span><button id="btnCloseSessions">关闭</button></div>
+    <div class="modalbody" id="slist"></div>
+  </div>
+</div>
+<div id="dmodal" class="modal" style="display:none">
+  <div class="modalbox" style="width:min(720px,94vw)">
+    <div class="modalhead"><b>已索引文件</b><span class="spacer"></span><button id="btnCloseDocs">关闭</button></div>
+    <div class="modalbody" id="dlist"></div>
+  </div>
+</div>
 <script>
 const $ = (id) => document.getElementById(id);
 const chat = $('chat'), q = $('q'), sendBtn = $('send');
+const RAG_TOKEN = "__RAG_TOKEN__";   // 服务端渲染页面时注入的本地 API 令牌
 let busy = false;
 let curDir = '';
+let curSession = null;
 let chatHistory = [];
 const sessionLog = [];
+
+/* 所有本地 API 请求统一带上 X-RAG-Token（服务端会校验，防跨站调用） */
+function apiFetch(url, opts) {
+  opts = opts || {};
+  const headers = Object.assign({}, opts.headers || {}, { 'X-RAG-Token': RAG_TOKEN });
+  if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+  return fetch(url, Object.assign({}, opts, { headers: headers }));
+}
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -144,7 +175,7 @@ function scrollDown() {
 
 /* ---------- 传输层：本地 HTTP/SSE（桌面版窗口和浏览器访问的都是进程内的 127.0.0.1 服务） ---------- */
 async function getStatus() {
-  const r = await fetch('/api/status', { cache: 'no-store' });
+  const r = await apiFetch('/api/status', { cache: 'no-store' });
   if (!r.ok) throw new Error('HTTP ' + r.status);
   return await r.json();
 }
@@ -164,7 +195,7 @@ function renderJob(j) {
 }
 async function pollJob() {
   try {
-    const r = await fetch('/api/index/status', { cache: 'no-store' });
+    const r = await apiFetch('/api/index/status', { cache: 'no-store' });
     const j = await r.json();
     renderJob(j);
     if (j.running) { idxTimer = setTimeout(pollJob, 700); return; }
@@ -185,7 +216,7 @@ async function startIndex(dir) {
   log.style.display = 'block';
   log.textContent = dir ? ('正在索引 ' + dir + ' …') : '正在重建索引（增量更新，先加载 embedding 模型约 10 秒）…';
   try {
-    const r = await fetch('/api/index', {
+    const r = await apiFetch('/api/index', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(dir ? { dir: dir } : {})
     });
@@ -206,11 +237,11 @@ async function startIndex(dir) {
     $('btnDir').disabled = false;
   }
 }
-async function runAsk(question, mode, onEvent, history) {
-  const res = await fetch('/api/ask', {
+async function runAsk(question, mode, onEvent, history, sessionId) {
+  const res = await apiFetch('/api/ask', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question: question, mode: mode, history: history || [] })
+    body: JSON.stringify({ question: question, mode: mode, history: history || [], session_id: sessionId || null })
   });
   if (!res.ok) throw new Error('HTTP ' + res.status);
   const reader = res.body.getReader();
@@ -264,7 +295,7 @@ function showHint(msg, ms) {
 }
 async function openDoc(path) {
   try {
-    const r = await fetch('/api/open', {
+    const r = await apiFetch('/api/open', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: path })
     });
@@ -408,6 +439,8 @@ async function ask() {
     await runAsk(text, mode, (ev) => {
       if (ev.type === 'status') {
         bot.statusEl.textContent = ev.message;
+      } else if (ev.type === 'session') {
+        curSession = ev.id;
       } else if (ev.type === 'tool') {
         const a = ev.args && Object.keys(ev.args).length ? JSON.stringify(ev.args) : '';
         bot.traceEl.textContent += '调用工具 ' + ev.name + (a ? ' ' + a : '') + '\n';
@@ -446,7 +479,7 @@ async function ask() {
       } else if (ev.type === 'error') {
         bot.statusEl.textContent = '出错：' + ev.message;
       }
-    }, history);
+    }, history, curSession);
   } catch (e) {
     bot.statusEl.textContent = '请求失败：' + e.message;
   }
@@ -479,7 +512,7 @@ $('btnDir').onclick = () => {
 $('btnIndex').onclick = () => { startIndex(''); };
 $('btnOpenDir').onclick = async () => {
   try {
-    const r = await fetch('/api/open_dir', {
+    const r = await apiFetch('/api/open_dir', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
     });
     const j = await r.json();
@@ -488,7 +521,7 @@ $('btnOpenDir').onclick = async () => {
 };
 $('btnCancel').onclick = async () => {
   try {
-    const r = await fetch('/api/index/cancel', {
+    const r = await apiFetch('/api/index/cancel', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
     });
     const j = await r.json();
@@ -497,12 +530,167 @@ $('btnCancel').onclick = async () => {
 };
 $('btnNew').onclick = () => {
   if (busy) { showHint('正在回答中，稍后再试', 3000); return; }
+  curSession = null;
   chatHistory = [];
   sessionLog.length = 0;
   chat.innerHTML = '<div class="empty" id="empty"><b>问点什么吧</b><br>回答只依据本地文件夹里的资料（或调用工具），并标出片段来源。</div>';
   showHint('已开始新对话', 2500);
   q.focus();
 };
+$('btnExportMd').onclick = async () => {
+  if (!sessionLog.length) { showHint('还没有可导出的对话', 4000); return; }
+  const lines = ['# 本机资料检索 对话记录', '', '_' + new Date().toLocaleString() + '_', ''];
+  sessionLog.forEach(m => {
+    lines.push(m.role === 'user' ? '## 问' : '## 答');
+    lines.push('');
+    lines.push(m.content);
+    lines.push('');
+  });
+  try {
+    const r = await apiFetch('/api/export', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: lines.join('\n'), format: 'md' })
+    });
+    const j = await r.json();
+    if (j.ok) showHint('已导出到：' + j.path, 10000);
+    else showHint('导出失败：' + (j.error || '未知错误'), 8000);
+  } catch (e) { showHint('导出失败：' + e.message, 8000); }
+};
+
+/* ---------- 历史对话（会话持久化） ---------- */
+function fmtTime(ts) {
+  if (!ts) return '';
+  try { return new Date(ts * 1000).toLocaleString(); } catch (e) { return ''; }
+}
+function newChat() {
+  curSession = null;
+  chatHistory = [];
+  sessionLog.length = 0;
+  chat.innerHTML = '<div class="empty" id="empty"><b>问点什么吧</b><br>回答只依据本地文件夹里的资料（或调用工具），并标出片段来源。</div>';
+}
+async function loadSession(id) {
+  if (busy) { showHint('正在回答中，稍后再试', 3000); return; }
+  try {
+    const r = await apiFetch('/api/session?id=' + encodeURIComponent(id), { cache: 'no-store' });
+    const j = await r.json();
+    if (!j.ok) { showHint('加载失败：' + (j.error || '未知错误'), 5000); return; }
+    const sess = j.session;
+    curSession = sess.id;
+    newChat();
+    curSession = sess.id;
+    (sess.messages || []).forEach(m => {
+      if (m.role === 'user') {
+        addMsg('user', m.content);
+        sessionLog.push({ role: 'user', content: m.content });
+      } else {
+        const bot = addMsg('bot', m.content);
+        bot.answerText = m.content;
+        if (m.sources && m.sources.length) renderSources(bot, { sources: m.sources, elapsed: '-' });
+        sessionLog.push({ role: 'assistant', content: m.content });
+      }
+    });
+    const msgs = sess.messages || [];
+    chatHistory = msgs.slice(-8).map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.content }));
+    $('smodal').style.display = 'none';
+    showHint('已打开会话：' + sess.title, 3000);
+    scrollDown();
+  } catch (e) { showHint('加载失败：' + e.message, 5000); }
+}
+async function openSessions() {
+  try {
+    const r = await apiFetch('/api/sessions', { cache: 'no-store' });
+    const j = await r.json();
+    const list = $('slist');
+    list.innerHTML = '';
+    if (!j.ok || !j.sessions || !j.sessions.length) {
+      list.innerHTML = '<div class="empty2">还没有历史对话。提问后会自动保存，下次可从这里继续。</div>';
+    } else {
+      j.sessions.forEach(s => {
+        const row = document.createElement('div');
+        row.className = 'srow';
+        const btn = document.createElement('button');
+        btn.className = 'sopen';
+        btn.textContent = (curSession === s.id ? '● ' : '') + s.title + '  （' + s.messages + ' 条 · ' + fmtTime(s.updated_at) + '）';
+        btn.title = '点击打开并继续这个会话';
+        btn.onclick = () => loadSession(s.id);
+        const del = document.createElement('button');
+        del.textContent = '删除';
+        del.onclick = async () => {
+          if (!confirm('删除会话「' + s.title + '」？')) return;
+          await apiFetch('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'delete', id: s.id }) });
+          if (curSession === s.id) { newChat(); }
+          openSessions();
+        };
+        row.appendChild(btn);
+        row.appendChild(del);
+        list.appendChild(row);
+      });
+    }
+    $('smodal').style.display = 'flex';
+  } catch (e) { showHint('读取历史对话失败：' + e.message, 5000); }
+}
+$('btnSessions').onclick = openSessions;
+$('btnCloseSessions').onclick = () => { $('smodal').style.display = 'none'; };
+
+/* ---------- 已索引文件：打开 / 重索引 / 移除 ---------- */
+async function openDocs() {
+  try {
+    const r = await apiFetch('/api/docs', { cache: 'no-store' });
+    const j = await r.json();
+    const box = $('dlist');
+    box.innerHTML = '';
+    if (!j.ok || !j.docs || !j.docs.length) {
+      box.innerHTML = '<div class="empty2">知识库为空，请先“重建索引”。</div>';
+    } else {
+      j.docs.forEach(d => {
+        const row = document.createElement('div');
+        row.className = 'drow';
+        const name = document.createElement('span');
+        name.className = 'dname';
+        name.textContent = d.file + '（' + d.chunks + ' 片段）';
+        name.title = d.path;
+        const open = document.createElement('button');
+        open.textContent = '打开';
+        open.onclick = () => openDoc(d.path);
+        const re = document.createElement('button');
+        re.textContent = '重索引';
+        re.title = '重新解析并向量化这个文件（不重建整个知识库）';
+        re.onclick = async () => {
+          re.disabled = true;
+          showHint('正在重索引 ' + d.file + ' …', 15000);
+          try {
+            const rr = await apiFetch('/api/doc/reindex', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: d.path }) });
+            const jj = await rr.json();
+            showHint(jj.ok ? ('已重索引：' + d.file + '（' + jj.chunks + ' 片段）') : ('重索引失败：' + (jj.error || '未知错误')), 7000);
+            await loadStatus();
+            openDocs();
+          } catch (e) { showHint('重索引失败：' + e.message, 7000); }
+        };
+        const rm = document.createElement('button');
+        rm.textContent = '移除';
+        rm.title = '从知识库移除（不会删除磁盘文件）';
+        rm.onclick = async () => {
+          if (!confirm('从知识库移除「' + d.file + '」？（不会删除磁盘文件）')) return;
+          try {
+            const rr = await apiFetch('/api/doc/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: d.path }) });
+            const jj = await rr.json();
+            showHint(jj.ok ? ('已从知识库移除：' + d.file) : ('移除失败：' + (jj.error || '未知错误')), 7000);
+            await loadStatus();
+            openDocs();
+          } catch (e) { showHint('移除失败：' + e.message, 7000); }
+        };
+        row.appendChild(name);
+        row.appendChild(open);
+        row.appendChild(re);
+        row.appendChild(rm);
+        box.appendChild(row);
+      });
+    }
+    $('dmodal').style.display = 'flex';
+  } catch (e) { showHint('读取文件列表失败：' + e.message, 5000); }
+}
+$('btnDocs').onclick = openDocs;
+$('btnCloseDocs').onclick = () => { $('dmodal').style.display = 'none'; };
 $('btnExport').onclick = async () => {
   if (!sessionLog.length) { showHint('还没有可导出的对话', 4000); return; }
   const lines = ['本机资料检索 对话记录 ' + new Date().toLocaleString(), ''];
@@ -511,7 +699,7 @@ $('btnExport').onclick = async () => {
     lines.push('');
   });
   try {
-    const r = await fetch('/api/export', {
+    const r = await apiFetch('/api/export', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: lines.join('\n') })
     });
@@ -547,6 +735,9 @@ const SET_FIELDS = [
   { k: 'route_sim_threshold', label: '分流相似度阈值', type: 'float', hint: '0.3~0.9，默认 0.52；模糊问题与资料库最相似片段达到该值才走检索' },
   { k: 'route_extra_doc_words', label: '额外资料关键词', type: 'text', hint: '逗号分隔；问题含这些词时直接按资料问题检索（如：RAG, 报销）' },
   { k: 'route_extra_chat_words', label: '强制通用对话关键词', type: 'text', hint: '逗号分隔；问题含这些词时强制走通用对话，不检索（如：笑话, 翻译）' },
+  { k: 'ignore_patterns', label: '敏感文件忽略规则', type: 'text', hint: '逗号分隔的通配符，匹配文件名（不区分大小写），命中的文件不索引；留空表示不忽略任何文件' },
+  { k: 'audit_max_bytes', label: '审计日志轮转大小（字节）', type: 'int', hint: 'logs/audit.log 超过该大小时轮转为 audit.log.1 再新建，默认 2000000（约 2MB）' },
+  { k: 'audit_mask', label: '审计日志脱敏', type: 'bool', hint: '记录前把问题中的手机号、身份证号、常见 token 与 password=xxx 替换为 ***' },
 ];
 let setDefaults = {};
 
@@ -594,7 +785,7 @@ function setMsg(text, isErr) {
 }
 async function openSettings() {
   try {
-    const r = await fetch('/api/config', { cache: 'no-store' });
+    const r = await apiFetch('/api/config', { cache: 'no-store' });
     const j = await r.json();
     setDefaults = j.defaults || {};
     buildSettings(j.config || {});
@@ -607,8 +798,11 @@ async function openSettings() {
 $('btnSettings').onclick = openSettings;
 $('btnCloseSet').onclick = () => { $('modal').style.display = 'none'; };
 $('modal').addEventListener('click', (e) => { if (e.target === $('modal')) $('modal').style.display = 'none'; });
+$('smodal').addEventListener('click', (e) => { if (e.target === $('smodal')) $('smodal').style.display = 'none'; });
+$('dmodal').addEventListener('click', (e) => { if (e.target === $('dmodal')) $('dmodal').style.display = 'none'; });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && $('modal').style.display !== 'none') $('modal').style.display = 'none';
+  if (e.key !== 'Escape') return;
+  ['modal', 'smodal', 'dmodal'].forEach(id => { if ($(id).style.display !== 'none') $(id).style.display = 'none'; });
 });
 $('btnResetSet').onclick = () => {
   buildSettings(setDefaults);
@@ -625,7 +819,7 @@ $('btnSaveSet').onclick = async () => {
     else patch[f.k] = el.value;
   });
   try {
-    const r = await fetch('/api/config', {
+    const r = await apiFetch('/api/config', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ patch: patch })
     });
