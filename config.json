@@ -18,5 +18,9 @@
   "audit_log": true,
   "system_prompt": "",
   "agent_system_prompt": "",
-  "chat_system_prompt": ""
+  "chat_system_prompt": "",
+  "route_mode": "hybrid",
+  "route_sim_threshold": 0.52,
+  "route_extra_doc_words": "",
+  "route_extra_chat_words": ""
 }

@@ -543,6 +543,10 @@ const SET_FIELDS = [
   { k: 'system_prompt', label: '自定义系统提示词', type: 'textarea', hint: '留空使用内置规则' },
   { k: 'agent_system_prompt', label: '自定义 Agent 提示词', type: 'textarea', hint: '留空使用内置规则' },
   { k: 'chat_system_prompt', label: '自定义通用对话提示词', type: 'textarea', hint: '闲聊/写作/翻译等非资料问题使用，留空使用内置规则' },
+  { k: 'route_mode', label: '问题分流模式', type: 'text', hint: 'hybrid（规则+检索相似度，默认）/ rules（只用关键词规则）/ model（模糊问题让小模型判断）' },
+  { k: 'route_sim_threshold', label: '分流相似度阈值', type: 'float', hint: '0.3~0.9，默认 0.52；模糊问题与资料库最相似片段达到该值才走检索' },
+  { k: 'route_extra_doc_words', label: '额外资料关键词', type: 'text', hint: '逗号分隔；问题含这些词时直接按资料问题检索（如：RAG, 报销）' },
+  { k: 'route_extra_chat_words', label: '强制通用对话关键词', type: 'text', hint: '逗号分隔；问题含这些词时强制走通用对话，不检索（如：笑话, 翻译）' },
 ];
 let setDefaults = {};
 

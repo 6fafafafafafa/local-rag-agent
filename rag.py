@@ -66,6 +66,10 @@ DEFAULT_CONFIG = {
     "system_prompt": "",
     "agent_system_prompt": "",
     "chat_system_prompt": "",
+    "route_mode": "hybrid",
+    "route_sim_threshold": 0.52,
+    "route_extra_doc_words": "",
+    "route_extra_chat_words": "",
 }
 _INT_RANGES = {
     "top_k": (1, 20),
@@ -80,9 +84,11 @@ _INT_RANGES = {
     "long_answer_chars": (100, 4000),
     "mcp_timeout": (5, 300),
 }
-_FLOAT_RANGES = {"temperature": (0.0, 1.5)}
+_FLOAT_RANGES = {"temperature": (0.0, 1.5), "route_sim_threshold": (0.3, 0.9)}
+_ROUTE_MODES = ("hybrid", "rules", "model")
 _STR_KEYS = ("chat_model", "embed_model", "default_dir", "keep_alive", "system_prompt",
-             "agent_system_prompt", "chat_system_prompt")
+             "agent_system_prompt", "chat_system_prompt", "route_mode",
+             "route_extra_doc_words", "route_extra_chat_words")
 _KEEP_ALIVE_RE = re.compile(r"^(-1|0|\d+[smh]?)$")
 SUPPORTED_EXT = {".md", ".markdown", ".txt", ".docx", ".pdf", ".xlsx", ".pptx",
                  ".xls", ".csv", ".tsv", ".html", ".htm",
@@ -197,8 +203,14 @@ def validate_config(user):
                 cfg[k] = bool(v)
         elif k in _STR_KEYS:
             s = str(v).strip()
-            if k in ("system_prompt", "agent_system_prompt", "chat_system_prompt"):
+            if k in ("system_prompt", "agent_system_prompt", "chat_system_prompt",
+                     "route_extra_doc_words", "route_extra_chat_words"):
                 cfg[k] = str(v)
+            elif k == "route_mode":
+                if s.lower() not in _ROUTE_MODES:
+                    errs.append("route_mode 只能是 hybrid / rules / model")
+                    continue
+                cfg[k] = s.lower()
             elif k == "keep_alive":
                 if not _KEEP_ALIVE_RE.match(s):
                     errs.append("keep_alive 格式应为 10m / 30s / 2h / 0 / -1")
@@ -219,6 +231,7 @@ def apply_config(cfg):
     global CONFIG, CHAT_MODEL, EMBED_MODEL, CHAT_OPTIONS, CHUNK_SIZE, CHUNK_OVERLAP, TOP_K
     global KEEP_ALIVE, SEARCH_BUDGET_CHARS, TOOL_RESULT_CHARS, HISTORY_TURNS, HISTORY_BUDGET_CHARS
     global LONG_ANSWER_CHARS, MCP_TIMEOUT, AUDIT_LOG, SYSTEM_PROMPT, AGENT_SYSTEM_PROMPT, CHAT_SYSTEM_PROMPT
+    global ROUTE_MODE, ROUTE_SIM_THRESHOLD, ROUTE_EXTRA_DOC_WORDS, ROUTE_EXTRA_CHAT_WORDS
     CONFIG = dict(cfg)
     CHAT_MODEL = str(cfg["chat_model"])
     EMBED_MODEL = str(cfg["embed_model"])
@@ -240,6 +253,12 @@ def apply_config(cfg):
                            else BUILTIN_AGENT_SYSTEM_PROMPT)
     CHAT_SYSTEM_PROMPT = (str(cfg["chat_system_prompt"]) if cfg.get("chat_system_prompt")
                           else BUILTIN_CHAT_SYSTEM_PROMPT)
+    ROUTE_MODE = str(cfg.get("route_mode") or "hybrid").lower()
+    ROUTE_SIM_THRESHOLD = float(cfg.get("route_sim_threshold", 0.52))
+    ROUTE_EXTRA_DOC_WORDS = str(cfg.get("route_extra_doc_words") or "")
+    ROUTE_EXTRA_CHAT_WORDS = str(cfg.get("route_extra_chat_words") or "")
+    _QV_CACHE.clear()
+    del _QV_CACHE_ORDER[:]
 
 
 def update_config(patch):
@@ -265,6 +284,8 @@ def update_config(patch):
 
 OLLAMA = "http://localhost:11434"
 EMBED_BATCH = 16
+_QV_CACHE = {}          # 查询向量缓存：key=(embed_model, query) -> 向量
+_QV_CACHE_ORDER = []
 apply_config(load_config())
 _ollama_lock = threading.RLock()   # 串行化 embed 与 chat，避免两个模型同时驻留显存
 
@@ -1117,6 +1138,19 @@ def kw_score(query, heading, text):
     return (len(qt & tt) + 0.5 * len(qt & ht) + 0.5 * len(qnum & tt)) / len(qt)
 
 
+def _embed_query(query):
+    """查询向量化（带 LRU 缓存）：同一问题在分流判断与正式检索之间只向量化一次。"""
+    key = (EMBED_MODEL, query)
+    v = _QV_CACHE.get(key)
+    if v is None:
+        v = embed([query], keep_alive="1m", progress=lambda d, t: None)[0]
+        _QV_CACHE[key] = v
+        _QV_CACHE_ORDER.append(key)
+        while len(_QV_CACHE_ORDER) > 64:
+            _QV_CACHE.pop(_QV_CACHE_ORDER.pop(0), None)
+    return v
+
+
 def retrieve(query, k=None, scope=None):
     k = TOP_K if k is None else k
     con = connect()
@@ -1128,7 +1162,7 @@ def retrieve(query, k=None, scope=None):
         if scope:
             return []
         raise RuntimeError("索引为空，请先索引资料（python rag.py index 目录 或界面点“重建索引”）")
-    qv = array.array("f", embed([query], keep_alive="1m", progress=lambda d, t: None)[0])
+    qv = array.array("f", _embed_query(query))
     for c in chunks:
         c["vec_score"] = cosine(qv, c["vec"])
         c["kw_score"] = kw_score(query, c["heading"], c["text"])
@@ -1462,9 +1496,17 @@ _TOOL_Q_RE = re.compile(r"天气|气温|下雨|温度|员工|E\d{3,}|查一下|�
 _GENERIC_Q_RE = re.compile(r"多少|几天|多久|哪一天|哪天|如何|怎么|怎样|哪些|哪个|谁负责|什么时候|是否|能不能|可以吗|时限")
 
 
-def classify_question(question):
+def _extra_words(text):
+    """把“逗号/顿号/分号/空格分隔”的自定义关键词串拆成列表（小写）。"""
+    return [w.strip().lower() for w in re.split(r"[,，、;；\s]+", text or "") if w.strip()]
+
+
+def classify_question(question, mode=None):
     """判断问题类型：time（日期时间，本地直接答）/ smalltalk（问候寒暄，本地直接答）/
-    general（通用对话，不检索、不带工具）/ rag（资料或工具类问题，走检索与工具）。"""
+    general（通用对话，不检索、不带工具）/ rag（资料或工具类问题，走检索与工具）。
+
+    规则命中（问候/时间/资料域/工具词/自定义词）优先；规则判不了的模糊问题按 route_mode 处理：
+    hybrid（默认）看资料库里有没有足够相似的片段，rules 直接按通用对话，model 让小模型二选一。"""
     q = (question or "").strip()
     if not q:
         return "rag"
@@ -1475,9 +1517,68 @@ def classify_question(question):
     core = re.sub(r"^(你好|您好|嗨|hi|hello)[，,。.!\s]+", "", q, flags=re.I).strip() or q
     if _TIME_Q_RE.match(core):
         return "time"
+    low = core.lower()
+    if any(w in low for w in _extra_words(ROUTE_EXTRA_CHAT_WORDS)):
+        return "general"
+    if any(w in low for w in _extra_words(ROUTE_EXTRA_DOC_WORDS)):
+        return "rag"
     if _DOC_DOMAIN_RE.search(core) or _TOOL_Q_RE.search(core):
         return "rag"
+    m = (mode or ROUTE_MODE or "hybrid").lower()
+    if m == "rules":
+        return "general"
+    if m == "model":
+        return _route_by_model(core)
+    return _route_by_retrieval(core)
+
+
+def _route_top(query):
+    """返回 (资料库中最相似片段的向量相似度, 相似度前 3 片段里的最高关键词得分)。"""
+    con = connect()
+    chunks = load_chunks(con)
+    if not chunks:
+        return 0.0, 0.0
+    qv = array.array("f", _embed_query(query))
+    scored = [(cosine(qv, c["vec"]), c) for c in chunks]
+    scored.sort(key=lambda x: -x[0])
+    best_sim = scored[0][0]
+    best_kw = max(kw_score(query, c["heading"], c["text"]) for _, c in scored[:3])
+    return best_sim, best_kw
+
+
+def _route_by_retrieval(query):
+    """模糊问题：资料库里存在足够相似的片段就按资料问题处理，否则按通用对话。
+    相似度达到阈值，或接近阈值且关键词有命中（如“什么是 RAG”命中 RAG 笔记标题）即走检索。"""
+    try:
+        sim, kw = _route_top(query)
+    except Exception:
+        return "general"
+    if sim >= ROUTE_SIM_THRESHOLD:
+        return "rag"
+    if sim >= ROUTE_SIM_THRESHOLD - 0.08 and kw >= 0.3:
+        return "rag"
     return "general"
+
+
+def _route_by_model(question):
+    """模糊问题交给小模型二选一（资料 / 闲聊），失败或回答无法识别时回退到检索相似度判断。"""
+    sys_p = ("判断用户的问题是否需要查询本地资料库（公司制度、流程、规定、业务数据）。"
+             "需要只回答“资料”，不需要（问候、闲聊、写作、翻译、算术、常识）只回答“闲聊”。")
+    payload = {"model": CHAT_MODEL, "messages": [{"role": "system", "content": sys_p},
+               {"role": "user", "content": question}], "stream": False, "think": False,
+               "keep_alive": KEEP_ALIVE, "options": dict(CHAT_OPTIONS, num_predict=8, temperature=0)}
+    try:
+        with _ollama_lock:
+            unload_if_loaded(EMBED_MODEL)
+            r = post("/api/chat", payload)
+        ans = ((r.get("message") or {}).get("content") or "").strip()
+        if "资料" in ans:
+            return "rag"
+        if "闲聊" in ans:
+            return "general"
+    except Exception:
+        pass
+    return _route_by_retrieval(question)
 
 
 def _looks_like_doc_question(question):
@@ -1805,7 +1906,7 @@ def agent_stream(question, top_k=None, max_rounds=4, history=None):
         break
 
     followup_ok = bool(hist) and bool(_FOLLOWUP_RE.search(question.strip()))
-    need_doc = _looks_like_doc_question(question)
+    need_doc = _looks_like_doc_question(question) or kind == "rag"
     if need_doc and ((not used_tool and not ((_CHITCHAT_RE.search(question.strip()) or followup_ok) and answer.strip())) or not answer.strip()):
         yield {"type": "status", "message": "改用固定检索兜底…"}
         if answer:

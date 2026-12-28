@@ -10,7 +10,7 @@
 - **工具调用（MCP）**：本地工具 `search_docs`（支持 `scope` 限定文档范围）/ `list_files` / `read_file` / `get_time`（当前日期时间，系统提示中也会注入当前时间），并通过 stdio JSON-RPC 接入 MCP 服务（`demo`：当前时间、员工查询；`weather`：天气）；调用超时 30 秒，超时或进程退出自动重启并重试
 - **多格式资料**：`.txt` `.md` `.docx` `.pdf` `.xlsx` `.xls` `.pptx` `.csv` `.tsv` `.html` `.json` `.log` `.yaml` `.yml` `.ini` `.xml` `.conf`，自动兼容 UTF-8 / GBK(GB18030) 编码；支持多目录、增量索引
 - **多轮对话**：保留最近几轮对话历史并计入上下文预算；追问自动做查询改写（“那…呢”补全上一轮问题）
-- **问题分流（闲聊不扯资料库）**：问候寒暄（“下午好”）与日期时间（“今天几号”）由本地直接回答（0 秒、不调模型、不检索）；闲聊、写作、翻译、算术、常识等通用问题走独立通用对话通道（不检索、不带工具、不输出引用编号）；制度/流程/天气/员工等资料与工具类问题仍走检索与工具流程
+- **问题分流（闲聊不扯资料库，可配置）**：问候寒暄（“下午好”）与日期时间（“今天几号”）由本地直接回答（0 秒、不调模型、不检索）；闲聊、写作、翻译、算术、常识等通用问题走独立通用对话通道（不检索、不带工具、不输出引用编号）；制度/流程/天气/员工等资料与工具类问题走检索与工具流程。规则判不了的边界问题（如“什么是 RAG”）按 `route_mode` 处理：`hybrid`（默认，看资料库里有没有足够相似的片段，有则按资料问题检索并带引用）、`rules`（只按关键词规则，模糊问题走通用对话）、`model`（让小模型二选一）；可用 `route_extra_doc_words` / `route_extra_chat_words` 追加自定义关键词（如把“RAG”加入资料词）
 - **上下文与显存控制**：`search_docs` 结果总量与单条工具结果均有字数上限；索引与问答阶段互斥调度，避免两个模型同时占用显存
 - **场景化回答**：默认 120 字以内；用户要求“展开/详细/分步骤/对比”时放宽到 `long_answer_chars` 并分条说明
 - **双界面**：`webui.py` 提供 127.0.0.1 网页版（SSE 流式输出）；`app.py` 用 pywebview 封装为原生桌面窗口，可打包成单个 exe
@@ -86,6 +86,9 @@ python -m PyInstaller --noconfirm --onefile --name mcp_runner ^
 | `audit_log` | `true` | 是否写审计日志 `logs/audit.log` |
 | `default_dir` | `D:\dataindex` | 默认资料目录 |
 | `system_prompt` / `agent_system_prompt` / `chat_system_prompt` | 空 | 留空使用内置提示词，填写则覆盖（分别对应检索回答、Agent 工具循环、通用对话） |
+| `route_mode` | `hybrid` | 边界问题分流：`hybrid`（规则 + 检索相似度）/ `rules`（纯规则）/ `model`（小模型二选一） |
+| `route_sim_threshold` | `0.52` | hybrid 模式下，问题与资料库最相似片段的向量相似度达到该值才走检索（0.3~0.9） |
+| `route_extra_doc_words` / `route_extra_chat_words` | 空 | 逗号分隔的自定义关键词：命中前者强制按资料问题检索，命中后者强制走通用对话（后者优先） |
 
 ## MCP 工具配置（mcp_servers.json）
 
@@ -108,7 +111,7 @@ python -m PyInstaller --noconfirm --onefile --name mcp_runner ^
 # 离线单元测试（不依赖 Ollama，22 项；CI 也会跑）
 python -m unittest discover -s tests -v
 
-# 自动评测（需 Ollama 已启动且已建好索引）：59 题，覆盖事实/多跳/拒答/闲聊通用/工具/路由/多轮
+# 自动评测（需 Ollama 已启动且已建好索引）：60 题，覆盖事实/多跳/拒答/闲聊通用/工具/路由/多轮
 python eval_auto.py
 python eval_auto.py --type tool --json eval_report.json
 python eval_auto.py --only f01,r01,u02
@@ -146,7 +149,7 @@ mcp_weather_server.py MCP 天气服务（uapis.cn）
 mcp_runner.py         打包后的 MCP 启动器
 mcp_servers.json      MCP 服务列表
 config.json           运行配置（也可在界面“设置”里改，保存即生效）
-eval_set.json         自动评测题集（59 题）
+eval_set.json         自动评测题集（60 题）
 eval_auto.py          自动评测脚本（准确率 + 工具选择正确率）
 eval_web.py           /api/ask 回归问题脚本
 tool_test.py          测试模型是否会发起 tool_calls

@@ -253,7 +253,7 @@ class IntentTest(unittest.TestCase):
     """问题分流：闲聊/时间/通用对话不应被扯到资料库检索上。"""
 
     def test_classify(self):
-        c = rag.classify_question
+        c = lambda q: rag.classify_question(q, mode="rules")
         for q in ("下午好", "晚上好！", "你好", "谢谢", "你是谁", "你能做什么", "再见"):
             self.assertEqual(c(q), "smalltalk", q)
         for q in ("现在几点了？", "今天几号", "今天星期几", "现在是什么时间", "今年是哪年"):
@@ -264,6 +264,71 @@ class IntentTest(unittest.TestCase):
                   "CEO 的生日是哪天？", "清远今天天气怎么样？", "帮我查一下员工 E1002 的部门和年假余额",
                   "培训从几号开始？", "我刚才问的是什么问题？"):
             self.assertEqual(c(q), "rag", q)
+
+    def test_hybrid_gate(self):
+        from unittest import mock
+        old_mode = rag.ROUTE_MODE
+        try:
+            rag.ROUTE_MODE = "hybrid"
+            with mock.patch.object(rag, "_route_top", return_value=(0.65, 0.1)):
+                self.assertEqual(rag.classify_question("什么是 RAG"), "rag")
+            with mock.patch.object(rag, "_route_top", return_value=(0.47, 0.4)):
+                self.assertEqual(rag.classify_question("什么是 RAG"), "rag")
+            with mock.patch.object(rag, "_route_top", return_value=(0.47, 0.1)):
+                self.assertEqual(rag.classify_question("如何学习编程"), "general")
+            with mock.patch.object(rag, "_route_top", return_value=(0.30, 0.0)):
+                self.assertEqual(rag.classify_question("讲个笑话"), "general")
+            # 规则命中的问题直接定类，不做相似度判断
+            with mock.patch.object(rag, "_route_top", side_effect=AssertionError("不应调用")):
+                self.assertEqual(rag.classify_question("报销标准是什么"), "rag")
+                self.assertEqual(rag.classify_question("下午好"), "smalltalk")
+                self.assertEqual(rag.classify_question("今天几号"), "time")
+        finally:
+            rag.ROUTE_MODE = old_mode
+
+    def test_route_extra_words(self):
+        old = rag.CONFIG
+        try:
+            ok, res = rag.update_config({"route_extra_doc_words": "量子力学", "route_extra_chat_words": ""})
+            self.assertTrue(ok, res)
+            self.assertEqual(rag.classify_question("什么是量子力学", mode="rules"), "rag")
+            # 强制通用词优先于资料词
+            ok, res = rag.update_config({"route_extra_doc_words": "笑话", "route_extra_chat_words": "笑话"})
+            self.assertTrue(ok, res)
+            self.assertEqual(rag.classify_question("讲个笑话", mode="rules"), "general")
+            ok, res = rag.update_config({"route_extra_doc_words": "", "route_extra_chat_words": ""})
+            self.assertTrue(ok, res)
+            ok, err = rag.update_config({"route_mode": "bad"})
+            self.assertFalse(ok)
+            self.assertIn("route_mode", err)
+            ok, err = rag.update_config({"route_sim_threshold": 0.1})
+            self.assertFalse(ok)
+            self.assertIn("route_sim_threshold", err)
+        finally:
+            rag.apply_config(old)
+            with open(rag.CONFIG_PATH, "w", encoding="utf-8") as f:
+                import json
+                json.dump(old, f, ensure_ascii=False, indent=2)
+
+    def test_embed_query_cache(self):
+        from unittest import mock
+        calls = []
+
+        def fake(texts, **kw):
+            calls.append(list(texts))
+            return [[1.0, 0.0]]
+
+        old_cache, old_order = dict(rag._QV_CACHE), list(rag._QV_CACHE_ORDER)
+        try:
+            with mock.patch.object(rag, "embed", side_effect=fake):
+                a = rag._embed_query("缓存测试问题")
+                b = rag._embed_query("缓存测试问题")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(list(a), list(b))
+        finally:
+            rag._QV_CACHE.clear()
+            rag._QV_CACHE.update(old_cache)
+            rag._QV_CACHE_ORDER[:] = old_order
 
     def test_local_replies(self):
         ans = rag._time_reply()

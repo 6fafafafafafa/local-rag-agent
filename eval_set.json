@@ -40,6 +40,7 @@
     {"id": "f37", "type": "fact", "q": "预算调整幅度超过多少需要总经理审批？", "expect": ["20%", "20％"]},
     {"id": "f38", "type": "fact", "q": "食堂午餐补贴每人每天多少元？", "expect": ["37"]},
     {"id": "f39", "type": "fact", "q": "加班夜宵补贴每次多少元？", "expect": ["23"]},
+    {"id": "f40", "type": "fact", "q": "什么是 RAG？", "expect": ["检索增强"]},
 
     {"id": "m01", "type": "multihop", "q": "新员工入职当天要带哪些材料？试用期是多久？", "expect": ["身份证", "3"], "all": true},
     {"id": "m02", "type": "multihop", "q": "数据库每天几点做全量备份？备份保留几天？", "expect": ["01:30", "30"], "all": true},
@@ -54,7 +55,8 @@
     {"id": "c02", "type": "chat", "q": "今天几号", "expect": []},
     {"id": "c03", "type": "chat", "q": "1+1 等于几", "expect": []},
     {"id": "c04", "type": "chat", "q": "讲个笑话", "expect": []},
-    {"id": "c05", "type": "chat", "q": "什么是 RAG", "expect": []},
+    {"id": "c05", "type": "chat", "q": "写一首关于春天的诗", "expect": []},
+    {"id": "c06", "type": "chat", "q": "解释一下什么是区块链", "expect": []},
 
     {"id": "t01", "type": "tool", "q": "现在几点了？", "expect": [":", "点", "星期"]},
     {"id": "t02", "type": "tool", "q": "帮我查一下员工 E1002 的部门和年假余额", "expect": ["财务部"], "tool": "mcp__demo__lookup_employee"},
