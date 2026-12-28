@@ -249,6 +249,53 @@ class AnswerTest(unittest.TestCase):
         self.assertIn("不要回答“没有找到/未找到”", m[0]["content"])
 
 
+class IntentTest(unittest.TestCase):
+    """问题分流：闲聊/时间/通用对话不应被扯到资料库检索上。"""
+
+    def test_classify(self):
+        c = rag.classify_question
+        for q in ("下午好", "晚上好！", "你好", "谢谢", "你是谁", "你能做什么", "再见"):
+            self.assertEqual(c(q), "smalltalk", q)
+        for q in ("现在几点了？", "今天几号", "今天星期几", "现在是什么时间", "今年是哪年"):
+            self.assertEqual(c(q), "time", q)
+        for q in ("讲个笑话", "1+1 等于几", "写一首关于春天的诗", "什么是 RAG", "陪我聊聊天"):
+            self.assertEqual(c(q), "general", q)
+        for q in ("你好，报销标准是什么？", "一线城市出差住宿每晚上限是多少元？", "公司年会在几月份举办？",
+                  "CEO 的生日是哪天？", "清远今天天气怎么样？", "帮我查一下员工 E1002 的部门和年假余额",
+                  "培训从几号开始？", "我刚才问的是什么问题？"):
+            self.assertEqual(c(q), "rag", q)
+
+    def test_local_replies(self):
+        ans = rag._time_reply()
+        self.assertIn("星期", ans)
+        self.assertIn(":", ans)
+        self.assertIn("点", ans)
+        for q in ("下午好", "谢谢", "你是谁", "好的"):
+            r = rag._smalltalk_reply(q)
+            self.assertTrue(r)
+            self.assertNotIn("资料库中没有找到", r)
+            self.assertNotIn("[1]", r)
+        self.assertIn("下午好", rag._smalltalk_reply("下午好"))
+
+    def test_doc_question_guard(self):
+        self.assertTrue(rag._looks_like_doc_question("公司年会在几月份举办？"))
+        self.assertTrue(rag._looks_like_doc_question("CEO 的生日是哪天？"))
+        self.assertFalse(rag._looks_like_doc_question("讲个笑话"))
+        self.assertFalse(rag._looks_like_doc_question("1+1 等于几"))
+
+    def test_chat_prompt_override(self):
+        old = rag.CONFIG
+        try:
+            ok, res = rag.update_config({"chat_system_prompt": "自定义通用提示词"})
+            self.assertTrue(ok, res)
+            self.assertEqual(rag.CHAT_SYSTEM_PROMPT, "自定义通用提示词")
+        finally:
+            rag.apply_config(old)
+            with open(rag.CONFIG_PATH, "w", encoding="utf-8") as f:
+                import json
+                json.dump(old, f, ensure_ascii=False, indent=2)
+
+
 class IndexTest(unittest.TestCase):
     def setUp(self):
         self._old_db = rag.DB_PATH

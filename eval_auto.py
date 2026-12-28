@@ -4,7 +4,7 @@
 用法：
   python eval_auto.py                    # 跑全部题目
   python eval_auto.py --only f01,r02     # 只跑指定 id
-  python eval_auto.py --type tool        # 只跑某一类型（fact/multihop/refusal/tool/route/followup）
+  python eval_auto.py --type tool        # 只跑某一类型（fact/multihop/refusal/tool/route/followup/chat）
   python eval_auto.py --json eval_report.json   # 另存 JSON 报告
 需要本机 Ollama 已启动，且已完成过索引（python rag.py index 目录）。
 """
@@ -46,7 +46,11 @@ def ask(question, history=None):
 def judge(case, res):
     typ = case["type"]
     ans = res["answer"]
-    if typ == "refusal":
+    if typ == "chat":
+        # 闲聊/通用对话：有回答、不检索、不带引用、不出现“没找到”类拒答
+        ok = (bool(ans.strip()) and res["sources"] == 0 and not res["tools"]
+              and not any(w in ans for w in ("没有找到", "未找到", "找不到", "资料库中没有")))
+    elif typ == "refusal":
         ok = ("没有找到" in ans) or ("未找到" in ans) or ("找不到" in ans) or bool(res["hint"])
     else:
         exp = case.get("expect") or []

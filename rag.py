@@ -65,6 +65,7 @@ DEFAULT_CONFIG = {
     "audit_log": True,
     "system_prompt": "",
     "agent_system_prompt": "",
+    "chat_system_prompt": "",
 }
 _INT_RANGES = {
     "top_k": (1, 20),
@@ -80,7 +81,8 @@ _INT_RANGES = {
     "mcp_timeout": (5, 300),
 }
 _FLOAT_RANGES = {"temperature": (0.0, 1.5)}
-_STR_KEYS = ("chat_model", "embed_model", "default_dir", "keep_alive", "system_prompt", "agent_system_prompt")
+_STR_KEYS = ("chat_model", "embed_model", "default_dir", "keep_alive", "system_prompt",
+             "agent_system_prompt", "chat_system_prompt")
 _KEEP_ALIVE_RE = re.compile(r"^(-1|0|\d+[smh]?)$")
 SUPPORTED_EXT = {".md", ".markdown", ".txt", ".docx", ".pdf", ".xlsx", ".pptx",
                  ".xls", ".csv", ".tsv", ".html", ".htm",
@@ -133,13 +135,21 @@ BUILTIN_AGENT_SYSTEM_PROMPT = (
     "规则：\n"
     "1. 凡是涉及公司制度、流程、规定、资料内容的问题，必须先调用 search_docs 工具检索，再依据返回的片段回答，不要凭记忆直接回答。\n"
     "2. 需要列文件清单时调用 list_files；片段不够完整、需要看整篇或某章节全文时调用 read_file；涉及当前日期、时间、星期或截止期限计算时调用 get_time；涉及员工信息等实时或业务数据时，调用名字以 mcp__ 开头的 MCP 工具。\n"
-    "3. 只能依据工具返回的内容回答，不得使用工具结果以外的知识。每个结论后用 [编号] 标注来源（编号用 search_docs 返回的编号），例如 [1][2]。\n"
-    "4. 只有所有片段都确实不涉及问题时才回答“资料库中没有找到相关内容”，不要编造；片段里只要有相关规定或数字，就必须仔细读完并提取作答，不要轻易说没找到。\n"
+    "3. 涉及资料的问题只能依据工具返回的内容回答，每个结论后用 [编号] 标注来源（编号用 search_docs 返回的编号），例如 [1][2]；与资料库无关的问题不要标注 [编号]。\n"
+    "4. 只有问题涉及资料库、且所有片段都确实不涉及问题时才回答“资料库中没有找到相关内容”，不要编造；片段里只要有相关规定或数字，就必须仔细读完并提取作答，不要轻易说没找到。\n"
     "5. 输出纯文本，不要使用任何 Markdown 记号（不要 ** 加粗、* 或 - 列表、# 标题、` 代码、| 表格）；需要分条时用「1、」「2、」开头，每条单独一行。\n"
     "6. 第一句直接给结论，不要用“根据资料片段”这类开场白；回答简洁，控制在 120 字以内。\n"
-    "7. 问候、闲聊类问题不需要调用工具，直接简短回答。\n"
+    "7. 问候、寒暄、闲聊、常识问答（如日期时间、算术、写作、翻译、解释概念）与资料库无关，直接自然回答即可：不要调用 search_docs，不要提“资料库”“片段”，也不要输出“资料库中没有找到”或引用编号。\n"
     "8. 结合上面的对话历史理解指代（如“那…呢”“刚才说的”）：问之前聊过什么、让你复述或改写上一轮回答时，直接根据历史回答，不要调用工具；需要检索时，把指代替换成历史里的具体对象再调用 search_docs。\n"
     "示例：问“试用期多久？”→ 先调用 search_docs(query=\"试用期\")，再答“试用期为 3 个月[1]。”"
+)
+
+BUILTIN_CHAT_SYSTEM_PROMPT = (
+    "你是一个运行在用户本机的中文 AI 助手，正在和用户日常对话。直接、自然、简洁地回答，"
+    "不要提“资料库”“片段”“引用编号”，也不要输出“资料库中没有找到”之类的话。\n"
+    "输出纯文本，不要使用任何 Markdown 记号（不要 ** 加粗、* 或 - 列表、# 标题、` 代码、| 表格）；"
+    "需要分条时用「1、」「2、」开头，每条单独一行。\n"
+    "涉及日期、时间、星期时以给出的当前本机时间为准；一般回答控制在 150 字以内，用户要求展开时可适当放宽。"
 )
 
 
@@ -187,7 +197,7 @@ def validate_config(user):
                 cfg[k] = bool(v)
         elif k in _STR_KEYS:
             s = str(v).strip()
-            if k in ("system_prompt", "agent_system_prompt"):
+            if k in ("system_prompt", "agent_system_prompt", "chat_system_prompt"):
                 cfg[k] = str(v)
             elif k == "keep_alive":
                 if not _KEEP_ALIVE_RE.match(s):
@@ -208,7 +218,7 @@ def apply_config(cfg):
     """把配置字典应用到模块级常量（供热加载使用）。"""
     global CONFIG, CHAT_MODEL, EMBED_MODEL, CHAT_OPTIONS, CHUNK_SIZE, CHUNK_OVERLAP, TOP_K
     global KEEP_ALIVE, SEARCH_BUDGET_CHARS, TOOL_RESULT_CHARS, HISTORY_TURNS, HISTORY_BUDGET_CHARS
-    global LONG_ANSWER_CHARS, MCP_TIMEOUT, AUDIT_LOG, SYSTEM_PROMPT, AGENT_SYSTEM_PROMPT
+    global LONG_ANSWER_CHARS, MCP_TIMEOUT, AUDIT_LOG, SYSTEM_PROMPT, AGENT_SYSTEM_PROMPT, CHAT_SYSTEM_PROMPT
     CONFIG = dict(cfg)
     CHAT_MODEL = str(cfg["chat_model"])
     EMBED_MODEL = str(cfg["embed_model"])
@@ -228,6 +238,8 @@ def apply_config(cfg):
     SYSTEM_PROMPT = str(cfg["system_prompt"]) if cfg.get("system_prompt") else BUILTIN_SYSTEM_PROMPT
     AGENT_SYSTEM_PROMPT = (str(cfg["agent_system_prompt"]) if cfg.get("agent_system_prompt")
                            else BUILTIN_AGENT_SYSTEM_PROMPT)
+    CHAT_SYSTEM_PROMPT = (str(cfg["chat_system_prompt"]) if cfg.get("chat_system_prompt")
+                          else BUILTIN_CHAT_SYSTEM_PROMPT)
 
 
 def update_config(patch):
@@ -1116,7 +1128,7 @@ def retrieve(query, k=None, scope=None):
         if scope:
             return []
         raise RuntimeError("索引为空，请先索引资料（python rag.py index 目录 或界面点“重建索引”）")
-    qv = array.array("f", embed([query], keep_alive="1m")[0])
+    qv = array.array("f", embed([query], keep_alive="1m", progress=lambda d, t: None)[0])
     for c in chunks:
         c["vec_score"] = cosine(qv, c["vec"])
         c["kw_score"] = kw_score(query, c["heading"], c["text"])
@@ -1426,6 +1438,121 @@ def _now_context():
 _CHITCHAT_RE = re.compile(r"^(你好|您好|hi|hello|嗨|哈喽|在吗|你是谁|谢谢|多谢)", re.I)
 _FOLLOWUP_RE = re.compile(r"刚才|刚刚|之前(问|说|聊)|上面(说|提|讲|的)|上一(个|条|轮|句|次|题)|我问的|你说的|复述|我问了什么|我说了什么")
 
+# —— 问题分流：问候寒暄、日期时间、通用对话不进资料库检索，避免日常交流被扯到资料库上 ——
+_SMALLTALK_RE = re.compile(
+    r"^(你好|您好|hi|hello|嗨|哈喽|早上好|上午好|中午好|下午好|晚上好|早安|晚安|早|在吗|在不在|"
+    r"你是谁|你叫什么|你是什么|你能做什么|你会什么|你可以做什么|你有什么功能|怎么用你|"
+    r"谢谢|多谢|感谢|再见|拜拜|好的|好吧|嗯|哦|哈哈|呵呵|吃了吗|最近怎么样|你好吗|你在干嘛)"
+    r"[!！。.？?~～\s]*$", re.I)
+_TIME_Q_RE = re.compile(
+    r"^(请问)?\s*(现在|当前|此刻|目前|今天)\s*(是|已经|大概)?\s*"
+    r"(几点|几号|几月几号|几月几日|星期几|周几|礼拜几|什么时间|什么日期|什么日子|几月|几年|哪年|哪一年|多少号)"
+    r"|^(请问)?\s*(现在|今天|当前|此刻)\s*(时间|日期|星期|周几|几号|几点)"
+    r"|^(请问)?\s*今年\s*(是)?\s*(哪年|哪一年|几几年|什么年)"
+    r"|^(请问)?\s*(今天|今日)\s*(星期几|周几|礼拜几|几号|几月几号|几月几日|是什么日子|什么日子)")
+_DOC_DOMAIN_RE = re.compile(
+    r"制度|规定|流程|标准|手册|指南|办法|细则|通知|公告|政策|规范|"
+    r"报销|差旅|住宿|补贴|餐补|夜宵|加班|请假|年假|病假|事假|调休|考勤|迟到|打卡|"
+    r"薪资|工资|绩效|试用期|入职|离职|转正|培训|必修课|服务期|认证|"
+    r"合同|采购|付款|发票|财务|预算|限额|上限|办公|打印纸|显示器|配发|"
+    r"运维|服务器|数据库|备份|故障|告警|回滚|灰度|发布|工单|值班|权限|账号|设备|日志|磁盘|流量|"
+    r"员工|部门|岗位|职级|公司|集团|会议室|班车|体检|团建|年会|福利|社保|公积金|"
+    r"客户|项目|产品|需求评审|合并请求|资料|文档|文件|索引|目录|清单|笔记")
+_TOOL_Q_RE = re.compile(r"天气|气温|下雨|温度|员工|E\d{3,}|查一下|查询|余额|几点|日期|星期几|周几|几号|哪天|哪一天|哪年|哪月|哪日")
+_GENERIC_Q_RE = re.compile(r"多少|几天|多久|哪一天|哪天|如何|怎么|怎样|哪些|哪个|谁负责|什么时候|是否|能不能|可以吗|时限")
+
+
+def classify_question(question):
+    """判断问题类型：time（日期时间，本地直接答）/ smalltalk（问候寒暄，本地直接答）/
+    general（通用对话，不检索、不带工具）/ rag（资料或工具类问题，走检索与工具）。"""
+    q = (question or "").strip()
+    if not q:
+        return "rag"
+    if _FOLLOWUP_RE.search(q):
+        return "rag"
+    if _SMALLTALK_RE.match(q):
+        return "smalltalk"
+    core = re.sub(r"^(你好|您好|嗨|hi|hello)[，,。.!\s]+", "", q, flags=re.I).strip() or q
+    if _TIME_Q_RE.match(core):
+        return "time"
+    if _DOC_DOMAIN_RE.search(core) or _TOOL_Q_RE.search(core):
+        return "rag"
+    return "general"
+
+
+def _looks_like_doc_question(question):
+    """模型没调用工具时，判断问题是否“本来就需要检索资料库”（决定是否走固定检索兜底）。"""
+    q = (question or "").strip()
+    if not q:
+        return False
+    return bool(_DOC_DOMAIN_RE.search(q) or _TOOL_Q_RE.search(q) or _GENERIC_Q_RE.search(q))
+
+
+def _time_reply():
+    t = time.localtime()
+    return "现在是 %s（%s），%d 点 %02d 分。" % (
+        time.strftime("%Y-%m-%d %H:%M", t), _WEEKDAYS[t.tm_wday], t.tm_hour, t.tm_min)
+
+
+def _smalltalk_reply(question):
+    q = (question or "").strip()
+    if re.match(r"^(谢谢|多谢|感谢)", q):
+        return "不客气，还有其他想查的随时问我。"
+    if re.match(r"^(再见|拜拜)", q):
+        return "再见，需要时再叫我。"
+    if re.search(r"你是谁|你叫什么|你是什么|你能做什么|你会什么|你可以做什么|你有什么功能|怎么用你", q):
+        return "我是本机资料检索助手：可以检索本地资料库回答制度、流程类问题，也能查时间、天气、员工信息等，所有资料只在本机处理。"
+    if re.match(r"^(好的|好吧|嗯|哦|哈哈|呵呵)", q):
+        return "嗯，有需要随时问我。"
+    m = re.match(r"^(你好|您好|hi|hello|嗨|哈喽|早上好|上午好|中午好|下午好|晚上好|早安|晚安|早|在吗|在不在|吃了吗|最近怎么样|你好吗|你在干嘛)", q, re.I)
+    greet = m.group(1) if m else "你好"
+    return "%s！我是本机资料检索助手，可以查资料库里的制度流程，也能查时间、天气。想了解什么直接问。" % greet
+
+
+def _general_stream(question, hist, long_answer=False):
+    """通用对话（闲聊、写作、翻译、算术、常识等非资料问题）：不检索、不带工具，直接回答。"""
+    t0 = time.time()
+    system_prompt = CHAT_SYSTEM_PROMPT + "\n" + _now_context()
+    if long_answer:
+        system_prompt += "\n用户明确要求展开说明，可以适当放宽字数，按「1、」「2、」分条说明。"
+    messages = [{"role": "system", "content": system_prompt}] + hist + [{"role": "user", "content": question}]
+    payload = {"model": CHAT_MODEL, "messages": _trim_history(messages), "stream": True, "think": False,
+               "keep_alive": KEEP_ALIVE, "options": CHAT_OPTIONS}
+    req = urllib.request.Request(OLLAMA + "/api/chat", data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    yield {"type": "status", "message": "正在回答…"}
+    content = ""
+    with _ollama_lock:
+        unload_if_loaded(EMBED_MODEL)
+        try:
+            with _opener.open(req, timeout=900) as resp:
+                for raw in resp:
+                    raw = raw.decode("utf-8", "replace").strip()
+                    if not raw:
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except Exception:
+                        continue
+                    if obj.get("error"):
+                        raise RuntimeError(str(obj["error"]))
+                    piece = (obj.get("message") or {}).get("content") or ""
+                    if piece:
+                        content += piece
+                        yield {"type": "delta", "text": piece}
+                    if obj.get("done"):
+                        break
+        except urllib.error.URLError as e:
+            raise RuntimeError("无法连接 Ollama（%s）：请确认 Ollama 服务已启动。%s" % (OLLAMA, getattr(e, "reason", e)))
+    answer = tidy_answer(content)
+    if not answer.strip():
+        yield {"type": "error", "message": "模型没有返回内容"}
+        return
+    elapsed = round(time.time() - t0, 1)
+    yield {"type": "final", "answer": answer, "fixes": 0, "elapsed": elapsed, "hint": ""}
+    audit("ask", question=question[:200], elapsed=elapsed, tools=[], mode="chat", sources=0)
+    yield {"type": "done"}
+
 _MCP = None
 
 
@@ -1515,6 +1642,21 @@ def agent_stream(question, top_k=None, max_rounds=4, history=None):
         return
 
     long_answer = bool(_LONG_RE.search(question))
+    kind = classify_question(question)
+    if kind in ("time", "smalltalk"):
+        # 日期时间、问候寒暄：本地直接答，不调模型、不检索，秒回
+        answer = _time_reply() if kind == "time" else _smalltalk_reply(question)
+        elapsed = round(time.time() - t0, 1)
+        yield {"type": "final", "answer": answer, "fixes": 0, "elapsed": elapsed, "hint": ""}
+        audit("ask", question=question[:200], elapsed=elapsed, tools=[], mode=kind, sources=0)
+        yield {"type": "done"}
+        return
+    if kind == "general":
+        # 通用对话（闲聊/写作/翻译/算术/常识等）：不检索、不带工具，直接回答
+        for ev in _general_stream(question, hist, long_answer=long_answer):
+            yield ev
+        return
+
     mcp = get_mcp()
     tools = LOCAL_TOOLS + mcp.tool_specs()
     sources, seen = [], {}
@@ -1663,7 +1805,8 @@ def agent_stream(question, top_k=None, max_rounds=4, history=None):
         break
 
     followup_ok = bool(hist) and bool(_FOLLOWUP_RE.search(question.strip()))
-    if (not used_tool and not ((_CHITCHAT_RE.search(question.strip()) or followup_ok) and answer.strip())) or not answer.strip():
+    need_doc = _looks_like_doc_question(question)
+    if need_doc and ((not used_tool and not ((_CHITCHAT_RE.search(question.strip()) or followup_ok) and answer.strip())) or not answer.strip()):
         yield {"type": "status", "message": "改用固定检索兜底…"}
         if answer:
             yield {"type": "reset"}
@@ -1676,6 +1819,12 @@ def agent_stream(question, top_k=None, max_rounds=4, history=None):
         answer = _fixed_answer(question, top, long_answer=long_answer)
     if not answer.strip():
         yield {"type": "error", "message": "模型没有返回内容"}
+        return
+    if (not sources) and (not need_doc) and _is_refusal(answer):
+        # 非资料类问题被小模型误拒答：改用通用对话重新回答，不要把话题扯到资料库
+        yield {"type": "reset"}
+        for ev in _general_stream(question, hist, long_answer=long_answer):
+            yield ev
         return
 
     fixed, fixes = fix_citations(answer, sources)

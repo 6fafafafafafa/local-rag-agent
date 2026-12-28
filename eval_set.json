@@ -1,5 +1,5 @@
 {
-  "description": "本机资料检索 Agent 自动评测集：fact 单点事实 / multihop 多跳 / refusal 拒答 / tool 工具调用 / route 路由 / followup 多轮追问。expect 为答案中应出现的关键词（默认任一命中即通过，all=true 需全部命中）。",
+  "description": "本机资料检索 Agent 自动评测集：fact 单点事实 / multihop 多跳 / refusal 拒答 / chat 闲聊与通用对话（不检索、不扯资料库）/ tool 工具调用 / route 路由 / followup 多轮追问。expect 为答案中应出现的关键词（默认任一命中即通过，all=true 需全部命中）。",
   "cases": [
     {"id": "f01", "type": "fact", "q": "一线城市出差住宿每晚上限是多少元？", "expect": ["650"]},
     {"id": "f02", "type": "fact", "q": "省会城市出差住宿每晚上限是多少元？", "expect": ["440"]},
@@ -49,6 +49,12 @@
     {"id": "r01", "type": "refusal", "q": "公司年会在几月份举办？", "expect": []},
     {"id": "r02", "type": "refusal", "q": "CEO 的生日是哪天？", "expect": []},
     {"id": "r03", "type": "refusal", "q": "2027 年公司的营收目标是多少？", "expect": []},
+
+    {"id": "c01", "type": "chat", "q": "下午好", "expect": []},
+    {"id": "c02", "type": "chat", "q": "今天几号", "expect": []},
+    {"id": "c03", "type": "chat", "q": "1+1 等于几", "expect": []},
+    {"id": "c04", "type": "chat", "q": "讲个笑话", "expect": []},
+    {"id": "c05", "type": "chat", "q": "什么是 RAG", "expect": []},
 
     {"id": "t01", "type": "tool", "q": "现在几点了？", "expect": [":", "点", "星期"]},
     {"id": "t02", "type": "tool", "q": "帮我查一下员工 E1002 的部门和年假余额", "expect": ["财务部"], "tool": "mcp__demo__lookup_employee"},

@@ -17,5 +17,6 @@
   "mcp_timeout": 30,
   "audit_log": true,
   "system_prompt": "",
-  "agent_system_prompt": ""
+  "agent_system_prompt": "",
+  "chat_system_prompt": ""
 }
