@@ -15,20 +15,15 @@
 """
 import argparse
 import array
-import hashlib
 import json
 import math
 import os
 import re
-import sqlite3
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-import zipfile
-import xml.etree.ElementTree as ET
-from html.parser import HTMLParser
 
 import mcp_client
 from ragcore import parsing as _parsing
@@ -396,7 +391,7 @@ def embed(texts, keep_alive="10m", evict_chat=False, progress=None, cancel=None)
             r = None
             for attempt in range(3):
                 try:
-                    r = post("/api/embed", {"model": EMBED_MODEL, "input": batch, "keep_alive": keep_alive})
+                    r = post("/api/embed", {"model": EMBED_MODEL, "input": batch, "keep_alive": keep_alive}, timeout=180)
                     break
                 except Exception:
                     if attempt == 2:
@@ -889,7 +884,9 @@ def _embed_query(query):
     key = (EMBED_MODEL, query)
     v = _QV_CACHE.get(key)
     if v is None:
-        v = embed([query], keep_alive="1m", progress=lambda d, t: None)[0]
+        # evict_chat=True：4GB 显存 / 16GB 内存下，生成模型驻留时再加载向量模型容易 OOM，
+        # 先卸载生成模型再向量化（下次生成前会再卸载向量模型，两个模型始终不同时驻留）
+        v = embed([query], keep_alive="1m", evict_chat=True, progress=lambda d, t: None)[0]
         _QV_CACHE[key] = v
         _QV_CACHE_ORDER.append(key)
         while len(_QV_CACHE_ORDER) > 64:
@@ -1245,7 +1242,7 @@ def tidy_answer(text):
     return out.strip()
 
 
-def build_messages(question, top, long_answer=False, strict=False):
+def build_messages(question, top, long_answer=False, strict=False, no_evidence=False):
     parts = []
     for i, c in enumerate(top, 1):
         parts.append("[%d] 文件：%s｜章节：%s\n%s" % (i, rel(c["path"]), c["heading"] or "正文", c["text"]))
@@ -1256,6 +1253,10 @@ def build_messages(question, top, long_answer=False, strict=False):
     if strict:
         sys_prompt += ("\n7. 注意：上面的【资料片段】中已经包含与问题直接相关的规定或数字，请逐条仔细阅读每个片段，"
                        "直接提取原文作答并标注 [编号]；不要回答“没有找到/未找到”。")
+    if no_evidence:
+        sys_prompt += ("\n7. 注意：【资料片段】中可能没有与问题直接相关的规定或数字。请逐条核对每个片段："
+                       "如果确实没有任何片段提及该问题，只回答“资料库中没有找到相关内容”，不要用常识或猜测作答；"
+                       "如果片段里确实有相关规定或数字，请提取作答并标注 [编号]。")
     return [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}]
 
 
@@ -1610,11 +1611,12 @@ def _strong_evidence(question, chunks, threshold=0.6):
     return None
 
 
-def _fixed_answer(question, top, long_answer=False, strict=False):
+def _fixed_answer(question, top, long_answer=False, strict=False, no_evidence=False):
     with _ollama_lock:
         unload_if_loaded(EMBED_MODEL)
         r = post("/api/chat", {"model": CHAT_MODEL,
-                               "messages": build_messages(question, top, long_answer=long_answer, strict=strict),
+                               "messages": build_messages(question, top, long_answer=long_answer, strict=strict,
+                                                          no_evidence=no_evidence),
                                "stream": False, "think": False, "keep_alive": KEEP_ALIVE, "options": CHAT_OPTIONS})
     if "error" in r:
         raise RuntimeError(str(r["error"]))
@@ -1839,6 +1841,30 @@ def agent_stream(question, top_k=None, max_rounds=4, history=None):
             except Exception:
                 pass
             audit("refusal_retry", question=question[:200], chunk=idx + 1, ok=retry_ok)
+    if (sources and need_doc and not _is_refusal(fixed)
+            and not re.search(r"\[\d+\]", fixed)):
+        # 资料类问题却给出不带任何引用编号的回答：可能是模型用常识猜测（如“年会通常在 12 月”）。
+        # 按片段里是否有较强证据分别处理：有证据→严格提取并要求带引用；无证据→提示按片段核对、没有就拒答。
+        yield {"type": "status", "message": "回答缺少来源依据，正在核对资料片段…"}
+        retry_ok, ans2 = False, ""
+        strong = _strong_evidence(question, sources) is not None
+        try:
+            ans2 = _fixed_answer(question, sources[:max(top_k, 3)], long_answer=long_answer,
+                                 strict=strong, no_evidence=not strong)
+            if ans2.strip():
+                if strong:
+                    if re.search(r"\[\d+\]", ans2) and not _is_refusal(ans2):
+                        fixed, fixes = fix_citations(ans2, sources)
+                        fixed = tidy_answer(fixed)
+                        retry_ok = True
+                else:
+                    if _is_refusal(ans2) or re.search(r"\[\d+\]", ans2):
+                        fixed, fixes = fix_citations(ans2, sources)
+                        fixed = tidy_answer(fixed)
+                        retry_ok = True
+        except Exception:
+            pass
+        audit("evidence_retry", question=question[:200], strong=strong, ok=retry_ok)
     hint = _refusal_hint(fixed)
     if sources:
         yield {"type": "sources", "sources": _source_dicts(sources), "elapsed": round(time.time() - t0, 1)}

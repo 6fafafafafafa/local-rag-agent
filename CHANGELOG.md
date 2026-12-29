@@ -19,10 +19,15 @@
 - **审计日志脱敏与轮转**：新增 `audit_mask`（默认开，手机号/身份证号/常见 token/`password=xxx` 替换为 `***`）与 `audit_max_bytes`（默认 2MB，超出轮转为 `audit.log.1`）
 
 ### 功能扩展
-- **会话持久化**：`rag.db` 新增 `sessions` / `messages` 表；Web 提问自动保存用户问题、回答与来源片段，首条问题作为会话标题；顶栏“历史对话”可打开、继续、删除旧会话；接口 `GET /api/sessions`、`GET /api/session?id=`、`POST /api/sessions`（create / rename / delete）
+- **会话持久化**：`rag.db` 新增 `sessions` / `messages` 表；Web 提问自动保存用户问题、回答与来源片段，首条问题作为会话标题；顶栏“历史对话”可打开、继续、重命名、删除旧会话；接口 `GET /api/sessions`、`GET /api/session?id=`、`POST /api/sessions`（create / rename / delete）
 - **文件维护**：顶栏“文件”面板列出已索引文件（打开 / 单文件重索引 / 移除）；新增 `rag.remove_doc()`、`rag.reindex_file()`、`rag.list_docs()`、CLI `remove` / `reindex`、接口 `GET /api/docs`、`POST /api/doc/remove`、`POST /api/doc/reindex`
 - **导出 Markdown**：`/api/export` 支持 `format: "md"`，界面新增“导出 MD”按钮
 - 设置面板新增 3 个字段：`ignore_patterns`、`audit_max_bytes`、`audit_mask`（`config.json` 共 27 项）
+
+### 修复
+- **工具调用中向量化导致 Ollama 崩溃/挂起**：`_embed_query()` 向量化查询前显式卸载生成模型（`evict_chat=True`），避免 4GB 显存 / 16GB 内存下两个模型同时驻留触发 llama-server OOM（日志 `Memory allocation failure / CUDA error`）；embed 请求超时设为 180 秒
+- **资料问题无引用猜测**：资料类问题若回答不带任何 `[n]` 引用编号（如“公司年会通常在 12 月举办”），按片段证据强弱自动重答一次：有强证据走严格提取并要求带引用，无证据走“按片段核对、没有就拒答”提示；审计记录 `evidence_retry`
+- **回归验证**：内存释放后真实模型端到端通过（会话持久化两轮问答、来源落库）；代表性 15 题回归全部通过（fact / multihop / refusal / tool / route / followup / chat 各类型覆盖）
 
 ### 测试
 - 离线单元测试增至 38 项：新增敏感文件忽略、审计脱敏、审计轮转、旧库 schema 迁移、索引快速跳过（不重算 SHA1）、单文件重索引/移除、会话 CRUD、API 令牌与 Origin 校验

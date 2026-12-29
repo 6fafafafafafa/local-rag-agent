@@ -575,7 +575,6 @@ async function loadSession(id) {
     const j = await r.json();
     if (!j.ok) { showHint('加载失败：' + (j.error || '未知错误'), 5000); return; }
     const sess = j.session;
-    curSession = sess.id;
     newChat();
     curSession = sess.id;
     (sess.messages || []).forEach(m => {
@@ -613,6 +612,14 @@ async function openSessions() {
         btn.textContent = (curSession === s.id ? '● ' : '') + s.title + '  （' + s.messages + ' 条 · ' + fmtTime(s.updated_at) + '）';
         btn.title = '点击打开并继续这个会话';
         btn.onclick = () => loadSession(s.id);
+        const ren = document.createElement('button');
+        ren.textContent = '重命名';
+        ren.onclick = async () => {
+          const t = prompt('新的会话标题：', s.title);
+          if (t === null || !t.trim()) return;
+          await apiFetch('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'rename', id: s.id, title: t.trim() }) });
+          openSessions();
+        };
         const del = document.createElement('button');
         del.textContent = '删除';
         del.onclick = async () => {
@@ -622,6 +629,7 @@ async function openSessions() {
           openSessions();
         };
         row.appendChild(btn);
+        row.appendChild(ren);
         row.appendChild(del);
         list.appendChild(row);
       });

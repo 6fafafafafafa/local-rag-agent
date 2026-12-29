@@ -218,6 +218,9 @@ class AnswerTest(unittest.TestCase):
         m2 = rag.build_messages("问题", top, long_answer=True)
         self.assertIn(str(rag.LONG_ANSWER_CHARS), m2[0]["content"])
         self.assertIn("当前本机时间", m[0]["content"])
+        m3 = rag.build_messages("问题", top, no_evidence=True)
+        self.assertIn("不要用常识", m3[0]["content"])
+        self.assertIn("资料库中没有找到相关内容", m3[0]["content"])
 
     def test_now_and_tools(self):
         now = rag._now_text()
