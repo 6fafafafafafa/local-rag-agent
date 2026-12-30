@@ -1,5 +1,7 @@
 # 本机资料检索 Agent（local-rag-agent）
 
+[![ci](https://github.com/6fafafafafafa/local-rag-agent/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/6fafafafafafa/local-rag-agent/actions/workflows/ci.yml)
+
 一个完全在本机运行、离线可用的资料检索与问答助手：把本地文件夹（txt / md / docx / pdf / xlsx / pptx 等）索引进 SQLite，用 Ollama 上的小模型做检索增强问答（RAG），并支持通过 MCP 协议调用外部工具（时间、员工查询、天气等），带原生桌面窗口与网页界面。
 
 ## 功能特性

@@ -76,7 +76,7 @@
 - **“新对话”按钮**：清空消息与多轮上下文
 - **“打开目录”按钮**：在文件管理器中打开当前资料目录（`POST /api/open_dir`），方便往知识库里放资料
 - **自动评测**：`eval_set.json`（54 题：事实 / 多跳 / 拒答 / 工具 / 路由 / 多轮）+ `eval_auto.py`（统计准确率与工具选择正确率，可输出 JSON 报告）
-- **离线单元测试**：`tests/test_unit.py`（22 项，不依赖 Ollama）与 GitHub Actions CI（`.github/workflows/ci.yml`）
+- **离线单元测试**：`tests/test_unit.py`（42 项，不依赖 Ollama）与 GitHub Actions CI（`.github/workflows/ci.yml`，Python 3.10 / 3.12 双版本；dev 分支已启用并通过）
 - **自动评测结果**：54 题全量评测 **54/54 通过（100%）**，工具选择 2/2（100%）
 - `LICENSE`（MIT）、`.gitattributes`
 
