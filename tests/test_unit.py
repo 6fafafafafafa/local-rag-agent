@@ -469,6 +469,55 @@ class McpClientTest(unittest.TestCase):
         self.assertFalse(srv.alive())
 
 
+class EmbedQueryTest(unittest.TestCase):
+    def setUp(self):
+        self._old_embed = rag.embed
+        self._old_mem = rag._available_phys_mb
+        rag._QV_CACHE.clear()
+        del rag._QV_CACHE_ORDER[:]
+
+    def tearDown(self):
+        rag.embed = self._old_embed
+        rag._available_phys_mb = self._old_mem
+        rag._QV_CACHE.clear()
+        del rag._QV_CACHE_ORDER[:]
+
+    def _fake(self, calls, fail_first=False):
+        def fn(texts, keep_alive="10m", evict_chat=False, progress=None, cancel=None):
+            calls.append(evict_chat)
+            if fail_first and not evict_chat:
+                raise RuntimeError("oom")
+            return [[1.0, 0.0, 0.0]]
+        return fn
+
+    def test_high_memory_keeps_chat_loaded(self):
+        calls = []
+        rag.embed = self._fake(calls)
+        rag._available_phys_mb = lambda: 8000.0
+        self.assertEqual(rag._embed_query("问题A"), [1.0, 0.0, 0.0])
+        self.assertEqual(calls, [False])
+        # 第二次同一问题命中缓存，不再调用 embed
+        rag._embed_query("问题A")
+        self.assertEqual(calls, [False])
+
+    def test_low_memory_evicts_chat(self):
+        calls = []
+        rag.embed = self._fake(calls)
+        rag._available_phys_mb = lambda: 800.0
+        rag._embed_query("问题B")
+        self.assertEqual(calls, [True])
+
+    def test_fallback_to_evict_on_error(self):
+        calls = []
+        rag.embed = self._fake(calls, fail_first=True)
+        rag._available_phys_mb = lambda: 8000.0
+        self.assertEqual(rag._embed_query("问题C"), [1.0, 0.0, 0.0])
+        self.assertEqual(calls, [False, True])
+
+    def test_available_mem_positive(self):
+        self.assertGreater(rag._available_phys_mb(), 0.0)
+
+
 class SecurityTest(unittest.TestCase):
     def test_ignore_patterns(self):
         from ragcore import security

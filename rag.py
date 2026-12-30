@@ -879,14 +879,50 @@ def kw_score(query, heading, text):
     return (len(qt & tt) + 0.5 * len(qt & ht) + 0.5 * len(qnum & tt)) / len(qt)
 
 
+_EMBED_NEED_FREE_MB = 2500   # 可用内存低于该值时，向量化前先卸载生成模型（避免两个模型同时驻留 OOM）
+
+
+def _available_phys_mb():
+    """当前可用物理内存（MB）。获取失败返回 0（按内存紧张处理，走保守路径）。"""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MEMSTAT(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            st = _MEMSTAT()
+            st.dwLength = ctypes.sizeof(st)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return float(st.ullAvailPhys) / (1024.0 * 1024.0)
+        else:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for ln in f:
+                    if ln.startswith("MemAvailable:"):
+                        return float(ln.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return 0.0
+
+
 def _embed_query(query):
-    """查询向量化（带 LRU 缓存）：同一问题在分流判断与正式检索之间只向量化一次。"""
+    """查询向量化（带 LRU 缓存）：同一问题在分流判断与正式检索之间只向量化一次。
+    可用内存充足时允许生成模型与向量模型共存（快）；内存紧张时先卸载生成模型再向量化（稳）。"""
     key = (EMBED_MODEL, query)
     v = _QV_CACHE.get(key)
     if v is None:
-        # evict_chat=True：4GB 显存 / 16GB 内存下，生成模型驻留时再加载向量模型容易 OOM，
-        # 先卸载生成模型再向量化（下次生成前会再卸载向量模型，两个模型始终不同时驻留）
-        v = embed([query], keep_alive="1m", evict_chat=True, progress=lambda d, t: None)[0]
+        low_mem = _available_phys_mb() < _EMBED_NEED_FREE_MB
+        try:
+            v = embed([query], keep_alive="1m", evict_chat=low_mem, progress=lambda d, t: None)[0]
+        except Exception:
+            if low_mem:
+                raise
+            # 共存失败（Ollama 报内存不足等）：退回“先卸载生成模型再向量化”的保守路径重试一次
+            v = embed([query], keep_alive="1m", evict_chat=True, progress=lambda d, t: None)[0]
         _QV_CACHE[key] = v
         _QV_CACHE_ORDER.append(key)
         while len(_QV_CACHE_ORDER) > 64:

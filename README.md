@@ -120,10 +120,10 @@ python -m PyInstaller --noconfirm --onefile --name mcp_runner ^
 ## 测试与评测
 
 ```bash
-# 离线单元测试（不依赖 Ollama，38 项；CI 也会跑）
+# 离线单元测试（不依赖 Ollama，42 项；CI 也会跑）
 python -m unittest discover -s tests -v
 
-# 自动评测（需 Ollama 已启动且已建好索引）：60 题，覆盖事实/多跳/拒答/闲聊通用/工具/路由/多轮
+# 自动评测（需 Ollama 已启动且已建好索引）：61 题，覆盖事实/多跳/拒答/闲聊通用/工具/路由/多轮
 python eval_auto.py
 python eval_auto.py --type tool --json eval_report.json
 python eval_auto.py --only f01,r01,u02
@@ -132,21 +132,23 @@ python eval_auto.py --only f01,r01,u02
 python eval_web.py
 ```
 
-**最近一次全量评测结果**（2026-12-26，dev 分支；i7-12700H / RTX 3050 Ti 4GB / 16GB，`qwen3.5:4b` + `bge-m3`，示例资料库 21 个文件）：
+**最近一次全量评测结果**（2026-12-30，dev 分支；i7-12700H / RTX 3050 Ti 4GB / 16GB，`qwen3.5:4b` + `bge-m3`，示例资料库 21 个文件）：
 
 | 类型 | 通过/总数 | 通过率 |
 |---|---|---|
-| fact 事实 | 39/39 | 100% |
+| fact 事实 | 40/40 | 100% |
 | multihop 多跳 | 4/4 | 100% |
 | refusal 拒答 | 3/3 | 100% |
 | tool 工具调用 | 3/3 | 100% |
 | route 路由 | 2/2 | 100% |
 | followup 多轮 | 3/3 | 100% |
-| **合计** | **54/54** | **100%** |
+| chat 闲聊通用 | 6/6 | 100% |
+| **合计** | **61/61** | **100%** |
 
 - 工具选择正确率 2/2（100%，指需要 MCP 工具的题目）；`现在几点了` 由系统注入的当前时间直接作答，不再误拒答
-- 54 题全量用时约 17.6 分钟（平均每题约 20 秒）；此前偶发的“食堂午餐补贴”误拒答已通过 `scope` 防幻觉校验与误拒答重试解决
-- 离线单元测试 22 项全部通过；桌面版 exe `--selftest` 全部通过
+- 单题约 18–45 秒：可用内存充足时两个模型共存（约 18–22 秒/题），内存紧张时先卸载生成模型再向量化（约 33–45 秒/题）
+- 资料类问题若回答不带任何引用编号（疑似常识猜测），会自动按片段证据强弱重答一次；此前偶发的“食堂午餐补贴”误拒答已通过 `scope` 防幻觉校验与误拒答重试解决
+- 离线单元测试 42 项全部通过；桌面版 exe `--selftest` 全部通过
 
 ## 项目结构
 
@@ -165,12 +167,12 @@ mcp_weather_server.py MCP 天气服务（uapis.cn）
 mcp_runner.py         打包后的 MCP 启动器
 mcp_servers.json      MCP 服务列表
 config.json           运行配置（也可在界面“设置”里改，保存即生效）
-eval_set.json         自动评测题集（60 题）
+eval_set.json         自动评测题集（61 题）
 eval_auto.py          自动评测脚本（准确率 + 工具选择正确率）
 eval_web.py           /api/ask 回归问题脚本（自动携带本地令牌）
 tool_test.py          测试模型是否会发起 tool_calls
 ground_truth.json     示例资料库的答案事实（评测用）
-tests/test_unit.py    离线单元测试（38 项：配置、解析、预算、引用、索引维护、安全、会话、Web 鉴权）
+tests/test_unit.py    离线单元测试（42 项：配置、解析、预算、引用、索引维护、安全、会话、Web 鉴权、自适应向量化）
 sample_docs/          示例资料（RAG 笔记、报销制度、入职指南等）
 gen_corpus.py         生成测试语料脚本
 logs/audit.log        审计日志（运行后生成，已 gitignore）

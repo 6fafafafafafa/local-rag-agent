@@ -435,6 +435,7 @@ async function ask() {
   const mode = $('onlySearch').checked ? 'search' : 'ask';
   const history = chatHistory.slice();
   let answer = '';
+  let lastSources = [];
   try {
     await runAsk(text, mode, (ev) => {
       if (ev.type === 'status') {
@@ -453,6 +454,7 @@ async function ask() {
         answer = '';
         bot.textEl.textContent = '';
       } else if (ev.type === 'sources') {
+        lastSources = ev.sources || [];
         renderSources(bot, ev);
       } else if (ev.type === 'delta') {
         answer += ev.text;
@@ -468,7 +470,7 @@ async function ask() {
         if (mode === 'ask') {
           chatHistory.push({ role: 'user', content: text }, { role: 'assistant', content: finalAns });
           chatHistory = chatHistory.slice(-8);
-          sessionLog.push({ role: 'user', content: text }, { role: 'assistant', content: finalAns });
+          sessionLog.push({ role: 'user', content: text }, { role: 'assistant', content: finalAns, sources: lastSources });
         }
       } else if (ev.type === 'done') {
         if (mode === 'search') {
@@ -545,6 +547,11 @@ $('btnExportMd').onclick = async () => {
     lines.push('');
     lines.push(m.content);
     lines.push('');
+    if (m.role !== 'user' && m.sources && m.sources.length) {
+      lines.push('来源：');
+      m.sources.forEach(s => lines.push('- [' + s.n + '] ' + s.file + ' · ' + s.heading + ' · 片段#' + s.seq));
+      lines.push('');
+    }
   });
   try {
     const r = await apiFetch('/api/export', {
@@ -585,7 +592,7 @@ async function loadSession(id) {
         const bot = addMsg('bot', m.content);
         bot.answerText = m.content;
         if (m.sources && m.sources.length) renderSources(bot, { sources: m.sources, elapsed: '-' });
-        sessionLog.push({ role: 'assistant', content: m.content });
+        sessionLog.push({ role: 'assistant', content: m.content, sources: m.sources || [] });
       }
     });
     const msgs = sess.messages || [];
@@ -704,6 +711,9 @@ $('btnExport').onclick = async () => {
   const lines = ['本机资料检索 对话记录 ' + new Date().toLocaleString(), ''];
   sessionLog.forEach(m => {
     lines.push((m.role === 'user' ? '【问】' : '【答】') + m.content);
+    if (m.role !== 'user' && m.sources && m.sources.length) {
+      m.sources.forEach(s => lines.push('  来源 [' + s.n + '] ' + s.file + ' · ' + s.heading + ' · 片段#' + s.seq));
+    }
     lines.push('');
   });
   try {
