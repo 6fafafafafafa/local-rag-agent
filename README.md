@@ -31,7 +31,8 @@
 - [Ollama](https://ollama.com/) 已安装并在本机运行（默认 `http://localhost:11434`）
   - 生成模型：`qwen3.5:4b`（`ollama pull qwen3.5:4b`）
   - 向量模型：`bge-m3`（`ollama pull bge-m3`）
-- 可选：`pip install pypdf openpyxl xlrd`（解析 PDF / Excel 时需要；`.xls` 需要 `xlrd`）
+- 可选：`pip install pypdf openpyxl xlrd`（解析 PDF / Excel 时需要；`.xls` 需要 `xlrd`）；桌面窗口与打包需 `pip install pywebview pyinstaller`；也可直接 `pip install -r requirements.txt` 一次装齐
+- 架构与模块说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 ## 快速开始
 
@@ -173,6 +174,8 @@ eval_web.py           /api/ask 回归问题脚本（自动携带本地令牌）
 tool_test.py          测试模型是否会发起 tool_calls
 ground_truth.json     示例资料库的答案事实（评测用）
 tests/test_unit.py    离线单元测试（42 项：配置、解析、预算、引用、索引维护、安全、会话、Web 鉴权、自适应向量化）
+docs/ARCHITECTURE.md  架构说明（分层、索引/检索/问答管线、存储模型、安全模型、模型驻留策略）
+requirements.txt      可选依赖与打包依赖清单
 sample_docs/          示例资料（RAG 笔记、报销制度、入职指南等）
 gen_corpus.py         生成测试语料脚本
 logs/audit.log        审计日志（运行后生成，已 gitignore）

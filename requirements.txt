@@ -1,0 +1,8 @@
+# 运行可选依赖（解析 PDF / Excel / 旧版 xls 时需要；只处理 txt/md/docx/pptx/csv/html 可不装）
+pypdf>=4.0
+openpyxl>=3.1
+xlrd>=2.0
+
+# 桌面窗口与打包（仅 python app.py 或打包 exe 时需要）
+pywebview>=5.0
+pyinstaller>=6.0
