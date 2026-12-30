@@ -83,18 +83,35 @@
   .dname { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .srow button, .drow button { padding: 3px 9px; font-size: 12px; }
   .empty2 { color: var(--muted); text-align: center; padding: 18px 0; font-size: 13px; }
+  .pill.clickable { cursor: pointer; }
+  .pill.clickable:hover { color: var(--accent); }
+  .librow { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+  .librow:last-child { border-bottom: none; }
+  .librow .lname { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .librow .lmeta { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .librow button { padding: 3px 9px; font-size: 12px; }
+  .modalfoot input[type=text] { font: inherit; font-size: 13px; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px; width: 200px; }
+  .setrow input[type=password] { width: 100%; font: inherit; font-size: 13px; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px; }
+  .keyrow { display: flex; gap: 8px; align-items: center; }
+  .keyrow input { flex: 1; }
+  .keyrow button { padding: 3px 9px; font-size: 12px; white-space: nowrap; }
+  .setgroup { margin: 14px 0 4px; padding-top: 10px; border-top: 1px dashed var(--border); font-size: 13px; font-weight: 600; color: var(--fg); }
+  .setgroup:first-child { border-top: none; margin-top: 2px; padding-top: 0; }
 </style>
 </head>
 <body>
 <header>
   <h1>本机资料检索</h1>
   <span class="pill" id="dirpill" title="当前索引目录">目录加载中…</span>
+  <span class="pill clickable" id="libpill" title="当前知识库（点击管理/切换知识库）">知识库</span>
   <span class="pill" id="stat">加载中…</span>
   <span class="pill warnpill" id="pendpill" style="display:none" title="资料文件有变化，点“重建索引”更新知识库"></span>
   <span class="spacer"></span>
   <button id="btnNew" title="清空当前对话与多轮上下文（下一条提问会新建会话）">新对话</button>
   <button id="btnSessions" title="查看并继续历史对话（保存在 rag.db 中）">历史对话</button>
   <button id="btnDocs" title="查看已索引文件：打开 / 单文件重索引 / 移除">文件</button>
+  <button id="btnLibs" title="多知识库：新建 / 切换 / 重命名 / 删除，各库文件与会话互相隔离">知识库</button>
+  <button id="btnBackups" title="一键备份知识库与配置，或从备份恢复">备份</button>
   <button id="btnDir" title="更换要检索的文件夹">更换目录</button>
   <button id="btnOpenDir" title="在文件管理器中打开当前资料目录，方便往里放资料">打开目录</button>
   <button id="btnIndex" title="对当前索引目录做增量索引">重建索引</button>
@@ -145,6 +162,30 @@
   <div class="modalbox" style="width:min(720px,94vw)">
     <div class="modalhead"><b>已索引文件</b><span class="spacer"></span><button id="btnCloseDocs">关闭</button></div>
     <div class="modalbody" id="dlist"></div>
+  </div>
+</div>
+<div id="lmodal" class="modal" style="display:none">
+  <div class="modalbox" style="width:min(680px,94vw)">
+    <div class="modalhead"><b>知识库</b><span class="spacer"></span><button id="btnCloseLibs">关闭</button></div>
+    <div class="modalbody" id="llist"></div>
+    <div class="modalfoot">
+      <input type="text" id="newLibName" placeholder="新知识库名称" maxlength="40">
+      <button id="btnCreateLib">新建</button>
+      <button id="btnCreateLibSwitch">新建并切换</button>
+      <span class="spacer"></span>
+      <button id="btnClearCache" title="清空当前知识库的回答缓存（相同问题不再秒回）">清空回答缓存</button>
+    </div>
+  </div>
+</div>
+<div id="bmodal" class="modal" style="display:none">
+  <div class="modalbox" style="width:min(680px,94vw)">
+    <div class="modalhead"><b>备份与恢复</b><span class="spacer"></span><button id="btnCloseBackups">关闭</button></div>
+    <div class="modalbody" id="blist"></div>
+    <div class="modalfoot">
+      <span id="bmsg" class="setmsg"></span>
+      <span class="spacer"></span>
+      <button class="primary" id="btnDoBackup">立即备份</button>
+    </div>
   </div>
 </div>
 <script>
@@ -327,12 +368,23 @@ async function loadStatus(retry) {
       $('dirpill').textContent = curDir || '未设置目录';
     }
     $('dirpill').title = '索引目录：' + (dirs.length ? dirs.join('；') : '未设置') + (s.indexed_at ? ' ｜ 最近索引：' + s.indexed_at : '');
+    if (s.library) {
+      $('libpill').textContent = '知识库：' + (s.library.name || s.library.id);
+      $('libpill').title = '当前知识库：' + (s.library.name || s.library.id) + '（' + (s.library.path || '') + '）｜ 点击管理/切换知识库';
+    }
+    const cache = s.cache || {};
+    const auto = s.auto_index || {};
+    let statTitle = '';
     if (s.mcp) {
       const mt = s.mcp.tools || [];
-      $('stat').title = '已加载 MCP 服务：' + ((s.mcp.servers || []).join('、') || '无') +
+      statTitle = '已加载 MCP 服务：' + ((s.mcp.servers || []).join('、') || '无') +
         '（MCP 工具 ' + mt.length + ' 个' + (mt.length ? '：' + mt.join('、') : '') + '）' +
         ((s.mcp.errors || []).length ? ' ｜ 错误：' + s.mcp.errors.join('；') : '');
     }
+    statTitle += (statTitle ? ' ｜ ' : '') + '回答缓存：' + (cache.count || 0) + ' 条，累计命中 ' + (cache.hits || 0) + ' 次' +
+      ' ｜ 自动增量索引：' + (auto.enabled ? ('开（每 ' + auto.interval + ' 秒检查，已自动运行 ' + (auto.runs || 0) + ' 次）') : '关') +
+      (s.cloud ? ' ｜ 云端兜底：已启用' : '');
+    $('stat').title = statTitle;
     // Ollama 状态提示
     if (s.ollama) {
       if (!s.ollama.ok) {
@@ -465,9 +517,15 @@ async function ask() {
         const finalAns = ev.answer || answer;
         bot.answerText = finalAns;
         bot.textEl.textContent = finalAns;
-        bot.statusEl.textContent = '完成，用时 ' + ev.elapsed + 's';
+        if (ev.cached) {
+          bot.statusEl.textContent = '来自回答缓存（' + (ev.cache_exact ? '相同问题' : '相似问 ' + ev.cache_sim) + '），用时 ' + ev.elapsed + 's';
+          bot.noteEl.textContent = '命中回答缓存，秒回；资料或模型变化后会自动失效';
+        } else {
+          bot.statusEl.textContent = '完成，用时 ' + ev.elapsed + 's';
+        }
         if (ev.fixes) bot.noteEl.textContent = '已自动修正 ' + ev.fixes + ' 处引用编号';
         if (ev.hint) bot.noteEl.textContent = ev.hint;
+        if (ev.cloud) bot.noteEl.textContent = (bot.noteEl.textContent ? bot.noteEl.textContent + '；' : '') + '本地模型未给出可靠引用，本次回答由云端模型生成';
         if (mode === 'ask') {
           chatHistory.push({ role: 'user', content: text }, { role: 'assistant', content: finalAns });
           chatHistory = chatHistory.slice(-8);
@@ -728,6 +786,197 @@ $('btnExport').onclick = async () => {
   } catch (e) { showHint('导出失败：' + e.message, 8000); }
 };
 
+/* ---------- 知识库：多库切换 / 新建 / 重命名 / 删除 ---------- */
+function fmtSize(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1024 / 1024).toFixed(1) + ' MB';
+}
+async function openLibs() {
+  try {
+    const r = await apiFetch('/api/libraries', { cache: 'no-store' });
+    const j = await r.json();
+    const box = $('llist');
+    box.innerHTML = '';
+    if (!j.ok) { box.innerHTML = '<div class="empty2">读取知识库失败：' + esc(j.error || '未知错误') + '</div>'; $('lmodal').style.display = 'flex'; return; }
+    const cur = j.current || {};
+    const libs = j.libraries || [];
+    libs.forEach(lib => {
+      const row = document.createElement('div');
+      row.className = 'librow';
+      const name = document.createElement('span');
+      name.className = 'lname';
+      name.textContent = (lib.current ? '● ' : '') + lib.name + (lib.id === 'default' ? '（默认）' : '');
+      name.title = lib.path || '';
+      const meta = document.createElement('span');
+      meta.className = 'lmeta';
+      meta.textContent = lib.docs + ' 文件 / ' + lib.chunks + ' 片段 · ' + fmtSize(lib.size);
+      meta.title = lib.exists ? ('数据库：' + lib.path + (lib.indexed_at ? ' ｜ 最近索引：' + lib.indexed_at : '')) : '尚未创建数据库文件（首次索引时生成）';
+      row.appendChild(name);
+      row.appendChild(meta);
+      if (!lib.current) {
+        const sw = document.createElement('button');
+        sw.textContent = '切换';
+        sw.title = '切换到这个知识库（文件、会话、回答缓存互相隔离）';
+        sw.onclick = async () => {
+          if (busy) { showHint('正在回答中，稍后再切换', 3000); return; }
+          const rr = await apiFetch('/api/library/switch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: lib.id }) });
+          const jj = await rr.json();
+          if (!jj.ok) { showHint('切换失败：' + (jj.error || '未知错误'), 6000); return; }
+          newChat();
+          showHint('已切换到知识库：' + lib.name, 4000);
+          await loadStatus();
+          openLibs();
+        };
+        row.appendChild(sw);
+      }
+      const ren = document.createElement('button');
+      ren.textContent = '重命名';
+      ren.onclick = async () => {
+        const t = prompt('新的知识库名称：', lib.name);
+        if (t === null || !t.trim()) return;
+        const rr = await apiFetch('/api/library/rename', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: lib.id, new_name: t.trim() }) });
+        const jj = await rr.json();
+        if (!jj.ok) { showHint('重命名失败：' + (jj.error || '未知错误'), 6000); return; }
+        await loadStatus();
+        openLibs();
+      };
+      row.appendChild(ren);
+      if (!lib.current && lib.id !== 'default') {
+        const del = document.createElement('button');
+        del.textContent = '删除';
+        del.title = '删除该知识库（连同其中的索引、会话与缓存；默认库和当前库不可删）';
+        del.onclick = async () => {
+          if (!confirm('删除知识库「' + lib.name + '」？其中的索引、会话和回答缓存都会被删除，且不可恢复（磁盘上的原始资料不受影响）。')) return;
+          const rr = await apiFetch('/api/library/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: lib.id }) });
+          const jj = await rr.json();
+          if (!jj.ok) { showHint('删除失败：' + (jj.error || '未知错误'), 6000); return; }
+          showHint('已删除知识库：' + lib.name, 4000);
+          openLibs();
+        };
+        row.appendChild(del);
+      }
+      box.appendChild(row);
+    });
+    const info = document.createElement('div');
+    info.className = 'hint';
+    info.style.cssText = 'font-size:12px;color:var(--muted);padding-top:8px;';
+    info.textContent = '当前：' + (cur.name || cur.id || '默认知识库') + '（' + (cur.path || '') + '）。每个知识库有独立的文件索引、历史对话和回答缓存；切换后请在“更换目录”里为它选择资料文件夹并重建索引。';
+    box.appendChild(info);
+    $('lmodal').style.display = 'flex';
+  } catch (e) { showHint('读取知识库失败：' + e.message, 5000); }
+}
+async function createLib(andSwitch) {
+  const inp = $('newLibName');
+  const name = inp.value.trim();
+  if (!name) { showHint('请输入知识库名称', 3000); return; }
+  try {
+    const r = await apiFetch('/api/library/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: name, switch: !!andSwitch }) });
+    const j = await r.json();
+    if (!j.ok) { showHint('新建失败：' + (j.error || '未知错误'), 6000); return; }
+    inp.value = '';
+    if (andSwitch) {
+      newChat();
+      showHint('已新建并切换到知识库：' + name, 4000);
+      await loadStatus();
+    } else {
+      showHint('已新建知识库：' + name, 4000);
+    }
+    openLibs();
+  } catch (e) { showHint('新建失败：' + e.message, 6000); }
+}
+$('btnLibs').onclick = openLibs;
+$('libpill').onclick = openLibs;
+$('btnCloseLibs').onclick = () => { $('lmodal').style.display = 'none'; };
+$('btnCreateLib').onclick = () => createLib(false);
+$('btnCreateLibSwitch').onclick = () => createLib(true);
+$('newLibName').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); createLib(true); } });
+$('btnClearCache').onclick = async () => {
+  try {
+    const r = await apiFetch('/api/cache/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const j = await r.json();
+    showHint(j.ok ? ('已清空回答缓存（' + (j.removed || 0) + ' 条）') : ('清空失败：' + (j.error || '未知错误')), 5000);
+    await loadStatus();
+  } catch (e) { showHint('清空失败：' + e.message, 5000); }
+};
+
+/* ---------- 备份与恢复 ---------- */
+function bmsg(text, isErr) {
+  const m = $('bmsg');
+  m.textContent = text || '';
+  m.className = 'setmsg' + (isErr ? ' err' : '');
+}
+async function openBackups() {
+  bmsg('', false);
+  try {
+    const r = await apiFetch('/api/backups', { cache: 'no-store' });
+    const j = await r.json();
+    const box = $('blist');
+    box.innerHTML = '';
+    const list = j.backups || [];
+    if (!j.ok || !list.length) {
+      box.innerHTML = '<div class="empty2">还没有备份。点“立即备份”把当前知识库（含会话与回答缓存）、配置、审计日志与 MCP 配置打包成 zip，存到程序目录的 backups/ 下。</div>';
+    } else {
+      list.forEach(b => {
+        const row = document.createElement('div');
+        row.className = 'librow';
+        const name = document.createElement('span');
+        name.className = 'lname';
+        name.textContent = b.name;
+        name.title = b.path || '';
+        const meta = document.createElement('span');
+        meta.className = 'lmeta';
+        meta.textContent = (b.created_at || fmtTime(b.mtime)) + ' · ' + (b.docs || 0) + ' 文件 / ' + (b.chunks || 0) + ' 片段 · ' + fmtSize(b.size);
+        row.appendChild(name);
+        row.appendChild(meta);
+        const rs = document.createElement('button');
+        rs.textContent = '恢复';
+        rs.title = '用这个备份覆盖当前知识库（保留当前 config.json）';
+        rs.onclick = () => doRestore(b.name, false);
+        const rc = document.createElement('button');
+        rc.textContent = '恢复（含配置）';
+        rc.title = '用这个备份覆盖当前知识库，并恢复备份里的 config.json';
+        rc.onclick = () => doRestore(b.name, true);
+        row.appendChild(rs);
+        row.appendChild(rc);
+        box.appendChild(row);
+      });
+    }
+    $('bmodal').style.display = 'flex';
+  } catch (e) { showHint('读取备份列表失败：' + e.message, 5000); }
+}
+async function doRestore(name, withConfig) {
+  if (busy) { showHint('正在回答中，稍后再恢复', 3000); return; }
+  const msg = '用备份「' + name + '」恢复' + (withConfig ? '（含配置文件 config.json）' : '（仅知识库，保留当前配置）') +
+    '？\n当前知识库的索引、会话与回答缓存会被覆盖（恢复前会自动留一份 .bak 备份文件）。';
+  if (!confirm(msg)) return;
+  try {
+    bmsg('正在恢复…', false);
+    const r = await apiFetch('/api/backup/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: name, restore_config: !!withConfig }) });
+    const j = await r.json();
+    if (!j.ok) { bmsg('恢复失败：' + (j.error || '未知错误'), true); showHint('恢复失败：' + (j.error || '未知错误'), 7000); return; }
+    newChat();
+    showHint('已从备份恢复：' + name + '（' + (j.docs || 0) + ' 文件 / ' + (j.chunks || 0) + ' 片段）', 7000);
+    await loadStatus();
+    openBackups();
+  } catch (e) { bmsg('恢复失败：' + e.message, true); showHint('恢复失败：' + e.message, 7000); }
+}
+$('btnBackups').onclick = openBackups;
+$('btnCloseBackups').onclick = () => { $('bmodal').style.display = 'none'; };
+$('btnDoBackup').onclick = async () => {
+  try {
+    bmsg('正在备份（SQLite 在线快照，包含未落盘的 WAL 数据）…', false);
+    const r = await apiFetch('/api/backup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const j = await r.json();
+    if (!j.ok) { bmsg('备份失败：' + (j.error || '未知错误'), true); showHint('备份失败：' + (j.error || '未知错误'), 7000); return; }
+    bmsg('已备份到：' + (j.path || j.name), false);
+    showHint('备份完成：' + j.name + '（' + fmtSize(j.size) + '）', 6000);
+    openBackups();
+    bmsg('已备份到：' + (j.path || j.name), false);
+  } catch (e) { bmsg('备份失败：' + e.message, true); showHint('备份失败：' + e.message, 7000); }
+};
+
 /* ---------- 设置面板（config.json 热更新） ---------- */
 const SET_FIELDS = [
   { k: 'chat_model', label: '生成模型', type: 'text', hint: 'Ollama 模型名，如 qwen3.5:4b' },
@@ -757,6 +1006,21 @@ const SET_FIELDS = [
   { k: 'ignore_patterns', label: '敏感文件忽略规则', type: 'text', hint: '逗号分隔的通配符，匹配文件名（不区分大小写），命中的文件不索引；留空表示不忽略任何文件' },
   { k: 'audit_max_bytes', label: '审计日志轮转大小（字节）', type: 'int', hint: 'logs/audit.log 超过该大小时轮转为 audit.log.1 再新建，默认 2000000（约 2MB）' },
   { k: 'audit_mask', label: '审计日志脱敏', type: 'bool', hint: '记录前把问题中的手机号、身份证号、常见 token 与 password=xxx 替换为 ***' },
+  { type: 'group', label: '自动增量索引' },
+  { k: 'auto_index', label: '自动增量索引', type: 'bool', hint: '后台定时检查资料目录，有新增/修改/删除时自动做增量索引（只对已经建过索引的知识库生效）' },
+  { k: 'auto_index_interval', label: '自动检查间隔（秒）', type: 'int', hint: '30~86400，默认 300（每 5 分钟检查一次）' },
+  { type: 'group', label: '回答缓存（相同/相似问题秒回）' },
+  { k: 'answer_cache', label: '启用回答缓存', type: 'bool', hint: '相同或高度相似的问题直接返回上次回答；资料、模型或检索参数变化后自动失效' },
+  { k: 'answer_cache_ttl', label: '缓存有效期（秒）', type: 'int', hint: '60~2592000，默认 86400（1 天）' },
+  { k: 'answer_cache_size', label: '缓存条数上限', type: 'int', hint: '8~1000，默认 128；超出后淘汰最久未使用的' },
+  { k: 'answer_cache_sim', label: '相似问命中阈值', type: 'float', hint: '0~0.99，默认 0.90；问题向量余弦相似度达到该值视为同一问题（0 表示只匹配完全相同的问题）' },
+  { type: 'group', label: '云端模型兜底（OpenAI 兼容接口，默认关闭）' },
+  { k: 'cloud_fallback', label: '启用云端兜底', type: 'bool', hint: '仅当本地模型拒答或回答没有引用时才调用云端模型；需先填好接口地址、密钥与模型名' },
+  { k: 'cloud_base_url', label: '接口地址', type: 'text', hint: '如 https://api.openai.com/v1（DeepSeek、通义等 OpenAI 兼容接口填对应的 /v1 地址）' },
+  { k: 'cloud_api_key', label: 'API Key', type: 'password', hint: '保存在本机 config.json；页面不回显已保存的密钥，留空表示保持不变' },
+  { k: 'cloud_model', label: '云端模型', type: 'text', hint: '如 gpt-4o-mini / deepseek-chat' },
+  { k: 'cloud_mode', label: '触发方式', type: 'text', hint: 'refusal（拒答或无引用时兜底，默认）/ long（回答过长被截断时）/ always（资料问题始终用云端）' },
+  { k: 'cloud_timeout', label: '请求超时（秒）', type: 'int', hint: '5~300，默认 60' },
 ];
 let setDefaults = {};
 
@@ -764,6 +1028,13 @@ function buildSettings(cfg) {
   const box = $('setform');
   box.innerHTML = '';
   SET_FIELDS.forEach(f => {
+    if (f.type === 'group') {
+      const g = document.createElement('div');
+      g.className = 'setgroup';
+      g.textContent = f.label;
+      box.appendChild(g);
+      return;
+    }
     const row = document.createElement('div');
     row.className = 'setrow';
     const lab = document.createElement('label');
@@ -778,6 +1049,23 @@ function buildSettings(cfg) {
       input = document.createElement('input');
       input.type = 'checkbox';
       input.checked = !!cfg[f.k];
+    } else if (f.type === 'password') {
+      input = document.createElement('input');
+      input.type = 'password';
+      input.value = '';
+      input.autocomplete = 'off';
+      input.placeholder = cfg[f.k + '_set'] ? '已配置（留空保持不变）' : '未配置';
+      const wrap = document.createElement('div');
+      wrap.className = 'keyrow';
+      const clr = document.createElement('button');
+      clr.type = 'button';
+      clr.textContent = '清除';
+      clr.title = '保存后清除已保存的密钥';
+      clr.onclick = () => { input.value = ''; input.dataset.clear = '1'; input.placeholder = '保存后清除已保存的密钥'; };
+      input.addEventListener('input', () => { delete input.dataset.clear; });
+      wrap.appendChild(input);
+      wrap.appendChild(clr);
+      ctl.appendChild(wrap);
     } else {
       input = document.createElement('input');
       input.type = (f.type === 'int' || f.type === 'float') ? 'number' : 'text';
@@ -785,7 +1073,7 @@ function buildSettings(cfg) {
       input.value = (cfg[f.k] === undefined || cfg[f.k] === null) ? '' : cfg[f.k];
     }
     input.id = 'set_' + f.k;
-    ctl.appendChild(input);
+    if (f.type !== 'password') ctl.appendChild(input);
     if (f.hint) {
       const h = document.createElement('div');
       h.className = 'hint';
@@ -819,9 +1107,11 @@ $('btnCloseSet').onclick = () => { $('modal').style.display = 'none'; };
 $('modal').addEventListener('click', (e) => { if (e.target === $('modal')) $('modal').style.display = 'none'; });
 $('smodal').addEventListener('click', (e) => { if (e.target === $('smodal')) $('smodal').style.display = 'none'; });
 $('dmodal').addEventListener('click', (e) => { if (e.target === $('dmodal')) $('dmodal').style.display = 'none'; });
+$('lmodal').addEventListener('click', (e) => { if (e.target === $('lmodal')) $('lmodal').style.display = 'none'; });
+$('bmodal').addEventListener('click', (e) => { if (e.target === $('bmodal')) $('bmodal').style.display = 'none'; });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  ['modal', 'smodal', 'dmodal'].forEach(id => { if ($(id).style.display !== 'none') $(id).style.display = 'none'; });
+  ['modal', 'smodal', 'dmodal', 'lmodal', 'bmodal'].forEach(id => { if ($(id).style.display !== 'none') $(id).style.display = 'none'; });
 });
 $('btnResetSet').onclick = () => {
   buildSettings(setDefaults);
@@ -830,12 +1120,16 @@ $('btnResetSet').onclick = () => {
 $('btnSaveSet').onclick = async () => {
   const patch = {};
   SET_FIELDS.forEach(f => {
+    if (f.type === 'group') return;
     const el = $('set_' + f.k);
     if (!el) return;
     if (f.type === 'bool') patch[f.k] = !!el.checked;
     else if (f.type === 'int') { if (el.value !== '') patch[f.k] = parseInt(el.value, 10); }
     else if (f.type === 'float') { if (el.value !== '') patch[f.k] = parseFloat(el.value); }
-    else patch[f.k] = el.value;
+    else if (f.type === 'password') {
+      if (el.dataset.clear === '1') patch[f.k] = '';
+      else if (el.value !== '') patch[f.k] = el.value;
+    } else patch[f.k] = el.value;
   });
   try {
     const r = await apiFetch('/api/config', {

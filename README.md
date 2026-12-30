@@ -20,8 +20,14 @@
 - **后台索引**：重建索引 / 更换目录在后台执行，带进度条与日志，可随时取消（取消不改动知识库）
 - **状态自检**：顶栏提示 Ollama 是否可用 / 缺少哪些模型、磁盘资料是否有新增修改删除；CLI 提供 `doctor`（配置/索引/Ollama/MCP 体检）与 `pending`（待索引变化清单）
 - **审计日志**：提问、工具调用、索引操作写入 `logs/audit.log`（JSONL）；超过 `audit_max_bytes` 自动轮转为 `audit.log.1`；`audit_mask` 开启时对问题中的手机号、身份证号、常见 token、`password=xxx` 脱敏
-- **架构分层（`ragcore/`）**：`rag.py` 保留为兼容门面与业务编排层，解析/切块（`ragcore/parsing.py`）、SQLite 存储与 schema 迁移（`ragcore/store.py`）、安全辅助（`ragcore/security.py`）、会话持久化（`ragcore/sessions.py`）拆为独立模块；索引任务启动时对分块参数取配置快照，运行中改设置不会造成同一批文档两套切块参数
-- **性能优化**：增量索引按 mtime + size 快速跳过未变化文件（不再每次重读全文算 SHA1）；片段向量与词项倒排表常驻内存（索引变化自动失效），关键词召回走倒排候选、余弦用 `math.sumprod` 加速；查询向量 LRU 缓存；数据库 schema 用 `PRAGMA user_version` 管理并自动迁移
+- **架构分层（`ragcore/`）**：`rag.py` 保留为兼容门面与业务编排层，解析/切块（`ragcore/parsing.py`）、SQLite 存储与 schema 迁移（`ragcore/store.py`）、安全辅助（`ragcore/security.py`）、会话持久化（`ragcore/sessions.py`）、回答缓存（`ragcore/cache.py`）、备份恢复（`ragcore/backup.py`）、多知识库注册表（`ragcore/libraries.py`）拆为独立模块；索引任务启动时对分块参数取配置快照，运行中改设置不会造成同一批文档两套切块参数
+- **性能优化**：增量索引按 mtime + size 快速跳过未变化文件（不再每次重读全文算 SHA1）；片段向量与词项倒排表常驻内存（索引变化自动失效），关键词召回优先走 SQLite FTS5 中文全文索引（`chunks_fts` 虚表，SQLite 不支持 FTS5 时自动退回内存倒排），向量存于扁平 `array('f')` 矩阵用 `memoryview` + `math.sumprod` 计算余弦；查询向量 LRU 缓存；数据库 schema 用 `PRAGMA user_version` 管理并自动迁移（当前 v3）
+- **自动增量索引**：后台守护线程按 `auto_index_interval`（默认 300 秒）检查磁盘变化，有新增/修改/删除时自动启动增量索引（只对已经建过索引的知识库生效；失败按指数退避，索引任务运行中不会重复触发）；可在设置面板关闭
+- **回答缓存（相同/相似问题秒回）**：资料类问题且无多轮历史时，相同问题（忽略标点/空白/大小写）直接返回上次回答；开启相似问匹配（`answer_cache_sim`，默认 0.90，按问题向量余弦）后，换个说法的同类问题也可复用；缓存条目带指纹（索引内容签名 + 模型 + 召回数 + 分流模式 + 检索预算），资料、模型或参数变化后自动失效；受 TTL 与条数上限（淘汰最旧）约束，界面显示“来自回答缓存”，可在知识库面板一键清空
+- **多知识库切换/隔离**：`libraries.json` 注册表 + `libraries/<id>.db`，每个库有独立的文件索引、历史对话与回答缓存；顶栏“知识库”面板可新建、切换、重命名、删除（默认库与当前库不可删）；CLI 提供 `lib list|create|switch|rename|delete`
+- **一键备份/恢复**：把当前知识库（SQLite 在线备份，含 WAL 中未落盘数据）、`config.json`、审计日志、MCP 配置与 manifest 打包为 zip 存到 `backups/`；恢复前校验白名单、`integrity_check` 与 schema 版本，替换前自动保留 `.bak_<时间戳>`；界面“备份”面板可立即备份、只恢复知识库或连同配置一起恢复；CLI 提供 `backup` / `backups` / `restore`
+- **解析增强**：表格保留行列结构并语义化输出（“列名：值；列名：值”，docx 表格、xlsx/xls、csv 均生效）；PDF 自动去除重复页眉页脚与页码行；章节层级识别增强（`第一章` / `第X节` / `一、` / `1.1` 分别映射 1/2/3 级，切块时保留完整章节路径）；`extract_images` / CLI `images` 可导出 docx / pptx / xlsx / pdf 内嵌图片到 `extracted_images/<文件名>/`
+- **云端模型兜底（默认关闭，OpenAI 兼容接口）**：`cloud_fallback` 开启并配置 `cloud_base_url` / `cloud_api_key` / `cloud_model` 后，仅当本地模型拒答或回答缺少引用（`cloud_mode=refusal`，另有 `long` / `always`）时才调用云端模型重答；页面不回显已保存的密钥，接口以 `cloud_api_key_set` 标明是否已配置；审计记录 `cloud_fallback`
 - **安全与权限**：本地 HTTP 接口启用令牌校验（启动时生成、注入页面、写入 `logs/webui.token`，`/api/*` 需带 `X-RAG-Token`），POST 校验 `Origin` 防跨站调用；`ignore_patterns` 敏感文件忽略规则（默认忽略 `*.key` `*.pem` `.env*` `id_rsa*` `*secret*` `*password*` 等，可留空关闭）；审计日志脱敏与轮转
 - **会话持久化**：每次提问自动保存到 `rag.db`（`sessions` / `messages` 表），顶栏“历史对话”可查看、继续、重命名、删除旧会话，首条问题自动作为标题；会话记录含来源片段
 - **文件维护**：顶栏“文件”面板列出已索引文件，可打开、单文件重索引（只重新解析并向量化该文件）、从知识库移除（不删磁盘文件）；CLI 提供 `remove` / `reindex`；支持导出 Markdown（“导出 MD”）
@@ -50,6 +56,14 @@ python rag.py pending            # 查看待索引的新增/修改/删除文件
 python rag.py doctor             # 体检：配置、索引、Ollama、MCP 工具
 python rag.py reindex "D:\dataindex\差旅报销标准.txt"   # 只重新索引单个文件
 python rag.py remove "差旅报销标准.txt"                 # 从知识库移除（不删磁盘文件）
+
+# 2.1 P1 新命令
+python rag.py lib list                                 # 列出知识库；另有 create/switch/rename/delete，如 lib create 财务资料
+python rag.py backup                                   # 备份当前知识库、配置、审计日志到 backups/
+python rag.py backups                                  # 列出已有备份
+python rag.py restore backups/backup_xxx.zip           # 从备份恢复（加 --no-config 只恢复知识库）
+python rag.py cache                                    # 查看回答缓存统计（--clear 清空）
+python rag.py images "D:\dataindex\某文档.docx"         # 导出文档内嵌图片到 extracted_images/
 
 # 3. 网页版界面（http://127.0.0.1:7860）
 python webui.py --open
@@ -102,6 +116,18 @@ python -m PyInstaller --noconfirm --onefile --name mcp_runner ^
 | `ignore_patterns` | 见说明 | 逗号分隔的文件名通配符（不区分大小写），命中的文件不索引；默认 `*.key,*.pem,*.p12,*.pfx,*.env,.env*,*.kdbx,*.keystore,id_rsa*,*secret*,*password*,*credential*`；留空表示不忽略任何文件 |
 | `audit_max_bytes` | `2000000` | `logs/audit.log` 超过该字节数时轮转为 `audit.log.1` 再新建 |
 | `audit_mask` | `true` | 审计日志写入前脱敏（手机号、身份证号、常见 token、`password=xxx` 等替换为 `***`） |
+| `auto_index` | `true` | 自动增量索引：后台定时检查资料目录变化并自动索引（只对已建过索引的库生效） |
+| `auto_index_interval` | `300` | 自动检查间隔（秒，30~86400）；失败后按 2×/4×/8× 退避 |
+| `answer_cache` | `true` | 回答缓存：资料类问题且无多轮历史时，相同/相似问题直接复用上次回答 |
+| `answer_cache_ttl` | `86400` | 缓存有效期（秒，60~2592000） |
+| `answer_cache_size` | `128` | 缓存条数上限（8~1000），超出淘汰最旧 |
+| `answer_cache_sim` | `0.90` | 相似问命中阈值（0~0.99，问题向量余弦）；0 表示只匹配完全相同的问题 |
+| `cloud_fallback` | `false` | 云端模型兜底开关（OpenAI 兼容接口，默认关闭） |
+| `cloud_base_url` | 空 | 云端接口地址，如 `https://api.openai.com/v1` |
+| `cloud_api_key` | 空 | 云端 API Key（界面不回显；只保存在本机 `config.json`） |
+| `cloud_model` | `gpt-4o-mini` | 云端模型名，如 `deepseek-chat` |
+| `cloud_mode` | `refusal` | 触发方式：`refusal`（拒答或无引用时兜底）/ `long`（长回答时也兜底）/ `always`（资料问题始终用云端） |
+| `cloud_timeout` | `60` | 云端请求超时（秒，5~300） |
 
 > 本地接口鉴权：`webui.py` / 桌面版启动时会生成一次性访问令牌并写入 `logs/webui.token`，页面脚本自动带上 `X-RAG-Token`；直接调用 `/api/*`（如 `eval_web.py`、curl）需带 `X-RAG-Token: <令牌>` 或 `?token=<令牌>`，也可用环境变量 `RAG_WEB_TOKEN` 固定令牌。
 
@@ -123,7 +149,7 @@ python -m PyInstaller --noconfirm --onefile --name mcp_runner ^
 ## 测试与评测
 
 ```bash
-# 离线单元测试（不依赖 Ollama，42 项；CI 也会跑）
+# 离线单元测试（不依赖 Ollama，55 项；CI 也会跑）
 python -m unittest discover -s tests -v
 
 # 自动评测（需 Ollama 已启动且已建好索引）：61 题，覆盖事实/多跳/拒答/闲聊通用/工具/路由/多轮
@@ -151,18 +177,21 @@ python eval_web.py
 - 工具选择正确率 2/2（100%，指需要 MCP 工具的题目）；`现在几点了` 由系统注入的当前时间直接作答，不再误拒答
 - 单题约 18–45 秒：可用内存充足时两个模型共存（约 18–22 秒/题），内存紧张时先卸载生成模型再向量化（约 33–45 秒/题）
 - 资料类问题若回答不带任何引用编号（疑似常识猜测），会自动按片段证据强弱重答一次；此前偶发的“食堂午餐补贴”误拒答已通过 `scope` 防幻觉校验与误拒答重试解决
-- 离线单元测试 42 项全部通过；桌面版 exe `--selftest` 全部通过
+- 离线单元测试 55 项全部通过（新增回答缓存、备份恢复、多知识库、FTS5、云端兜底、自动索引守卫、解析增强）；桌面版 exe `--selftest` 全部通过
 
 ## 项目结构
 
 ```
 rag.py                门面与 CLI：配置热加载、索引任务、检索、引用校验、Agent 循环、审计（兼容导出旧接口）
-ragcore/parsing.py    多格式解析与切块（txt/md/docx/pdf/xlsx/xls/pptx/csv/tsv/html/json…）
-ragcore/store.py      SQLite 存储、schema 版本迁移（PRAGMA user_version）、片段加载、文档查找
+ragcore/parsing.py    多格式解析与切块（txt/md/docx/pdf/xlsx/xls/pptx/csv/tsv/html/json…）、表格语义化、PDF 页眉页脚清理、章节层级、图片导出
+ragcore/store.py      SQLite 存储、schema 版本迁移（PRAGMA user_version）、片段加载、文档查找、FTS5 全文索引
+ragcore/cache.py      回答缓存（精确/相似问匹配、TTL、条数裁剪）
+ragcore/backup.py     备份打包（SQLite 在线快照）与恢复校验
+ragcore/libraries.py  多知识库注册表（libraries.json / libraries/<id>.db）
 ragcore/security.py   敏感文件忽略规则、审计日志脱敏与轮转
 ragcore/sessions.py   会话与消息持久化（sessions / messages 表）
-webui.py              网页服务（ThreadingHTTPServer）：令牌鉴权 + Origin 校验、状态、配置、后台索引任务、SSE 问答、会话/文件接口、打开文件、导出
-webui.html            前端单页（纯文本输出、工具轨迹、来源折叠、设置面板、索引进度条、多轮历史、历史对话、文件面板）
+webui.py              网页服务（ThreadingHTTPServer）：令牌鉴权 + Origin 校验、状态、配置、后台索引任务、自动增量索引、SSE 问答、会话/文件/知识库/备份/缓存接口、打开文件、导出
+webui.html            前端单页（纯文本输出、工具轨迹、来源折叠、设置面板、索引进度条、多轮历史、历史对话、文件面板、知识库面板、备份恢复面板）
 app.py                桌面版入口（pywebview 窗口 + 内置本地服务）与 --selftest 自检
 mcp_client.py         纯标准库 MCP 客户端（stdio JSON-RPC）与多服务管理（超时重启重试）
 mcp_demo_server.py    MCP 示例服务：当前时间、员工查询
@@ -175,7 +204,7 @@ eval_auto.py          自动评测脚本（准确率 + 工具选择正确率）
 eval_web.py           /api/ask 回归问题脚本（自动携带本地令牌）
 tool_test.py          测试模型是否会发起 tool_calls
 ground_truth.json     示例资料库的答案事实（评测用）
-tests/test_unit.py    离线单元测试（42 项：配置、解析、预算、引用、索引维护、安全、会话、Web 鉴权、自适应向量化）
+tests/test_unit.py    离线单元测试（55 项：配置、解析增强、预算、引用、索引维护、安全、会话、Web 鉴权、自适应向量化、回答缓存、备份恢复、多知识库、FTS5、云端兜底、自动索引）
 docs/ARCHITECTURE.md  架构说明（分层、索引/检索/问答管线、存储模型、安全模型、模型驻留策略）
 requirements.txt      可选依赖与打包依赖清单
 sample_docs/          示例资料（RAG 笔记、报销制度、入职指南等）
@@ -188,10 +217,13 @@ logs/webui.token      本次启动的本地 API 令牌（运行后生成，已 g
 
 - 扫描版 PDF（无文字层）不支持 OCR，会被跳过并提示
 - 旧版 `.ppt` 不支持；`.xls` 需要安装 `xlrd`
-- 资料新增或修改后需手动点击“重建索引”（顶栏会提示“有 N 个文件变化”，增量更新只处理变化的文件）
+- 资料新增或修改后默认会由“自动增量索引”在后台按间隔处理（顶栏也会提示“有 N 个文件变化”，可手动点“重建索引”立即更新）；自动索引只对已经建过索引的知识库生效
 - 同一时间索引对应一组目录；更换目录列表后，不在列表中的旧文件会从知识库移除（磁盘文件不受影响）
 - 4GB 显存下建议使用 4B 级小模型与 `num_ctx=4096`
 - 前端仍是单文件 `webui.html`（原生 JS，未拆成 ES Module，避免引入构建链与打包风险）；后端已拆分为 `ragcore/` 模块
-- 关键词召回使用内存倒排索引而非 SQLite FTS5（当前中文分词为二元组，自建倒排更契合）；资料规模到数万片段时内存占用会随向量与词项表线性增长
-- 修改 `embed_model`、`chunk_size`、`chunk_overlap` 后需要删除 `rag.db` 重新索引才能完全生效
+- 关键词召回优先使用 SQLite FTS5（`chunks_fts` 虚表，词项为二元组中文分词）；SQLite 未启用 FTS5 时自动退回内存倒排索引，结果一致
+- 备份只打包当前知识库（`rag.db`）、配置、审计日志与 MCP 配置，不含其他知识库文件与 `mcp_runner.exe`
+- 回答缓存仅对资料类问题且无多轮历史时生效；相似问匹配需要问题向量（首次会加载向量模型）
+- 云端兜底默认关闭；开启后会把命中的资料片段与问题发送到所配置的云端接口，敏感资料请谨慎开启
+- 修改 `embed_model`、`chunk_size`、`chunk_overlap` 后需要删除 `rag.db` 重新索引才能完全生效（回答缓存会随索引/模型变化自动失效）
 - 开发中的改动在 `dev` 分支，`main` 为稳定版

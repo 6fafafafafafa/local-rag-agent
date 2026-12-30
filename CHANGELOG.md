@@ -1,5 +1,26 @@
 # 更新日志
 
+## dev 分支（2026-12-30，P1 规模化与体验增强）
+
+### 新增
+- **自动增量索引**：Web 服务启动时拉起后台守护线程，按 `auto_index_interval`（默认 300 秒）调用 `pending_changes()`，发现新增/修改/删除且当前无索引任务时自动启动增量索引；只对已建立过索引的知识库生效，失败按 2×/4×/8× 退避，`RAG_NO_AUTO_INDEX=1` 可禁用；状态接口返回 `auto_index` 运行状态
+- **回答缓存（相同/相似问题秒回）**：schema v3 新增 `answer_cache` 表（`ragcore/cache.py`）；精确命中按归一化问题（去空白/标点、忽略大小写）匹配，不加载向量模型；相似问按问题向量余弦 ≥ `answer_cache_sim`（默认 0.90）复用；缓存指纹 = 索引内容签名 + 生成/向量模型 + `top_k` + `route_mode` + `search_budget_chars`，索引或参数变化自动失效；TTL 与条数上限裁剪；`agent_stream` 命中时直接输出 `final(cached=True, cache_sim, cache_exact)` 并写审计 `cached=True`；新增 CLI `cache [--clear]`、接口 `POST /api/cache/clear`
+- **一键备份/恢复**：`ragcore/backup.py` 用 SQLite 在线备份 API（含 WAL 未落盘数据）打包 `rag.db` / `config.json` / `audit.log` / `mcp_servers.json` / `manifest.json` 到 `backups/backup_<时间>.zip`；恢复校验文件白名单、`rag.db` 存在、`PRAGMA integrity_check`、schema 版本，替换前保留 `.bak_<时间戳>`；新增 CLI `backup` / `backups` / `restore [--no-config]`、接口 `POST /api/backup`、`GET /api/backups`、`POST /api/backup/restore`、界面“备份”面板
+- **多知识库切换/隔离**：`ragcore/libraries.py` 维护 `libraries.json`（active + items），默认库为 `rag.db`，其余为 `libraries/<id>.db`；每个库独立保存文件索引、会话与回答缓存；启动时 `_init_library()` 按注册表切换 `DB_PATH`；新增 CLI `lib list|create|switch|rename|delete`、接口 `GET /api/libraries`、`POST /api/library/{create,switch,rename,delete}`、界面“知识库”面板与顶栏当前库提示；默认库与当前活动库不可删除
+- **解析增强**（`ragcore/parsing.py`）：表格按行列语义化输出（`rows_to_text`：首行作表头输出“列名：值；列名：值”，docx `w:tbl` / xlsx / xls / csv 均生效）；PDF 去噪（`clean_pdf_pages` 去除页码行与在 ≥60% 页面首尾重复的页眉页脚）；章节层级增强（`plain_heading`：`第一章` / `第X节` / `一、` / `1.1` 映射 1/2/3 级，切块保留完整层级路径）；`extract_images()` 导出 docx / pptx / xlsx / pdf 内嵌图片到 `extracted_images/<文件名>/`，新增 CLI `images`
+- **规模化检索**：SQLite FTS5 虚表 `chunks_fts(chunk_id UNINDEXED, tokens, tokenize='unicode61')`，按索引签名自动重建（`meta.fts_sig`），查询用加引号词项的 OR 表达式；FTS5 不可用时自动回退内存倒排，结果一致；片段向量改为扁平 `array('f')` 矩阵 + `memoryview` 切片 `math.sumprod` 点积，降低内存与临时对象开销
+- **云端模型兜底（默认关闭）**：新增 `cloud_fallback` / `cloud_base_url` / `cloud_api_key` / `cloud_model` / `cloud_mode`（refusal / long / always）/ `cloud_timeout`；`cloud_chat()` 调用 OpenAI 兼容 `/chat/completions`；仅在资料类问题且（拒答、无引用或按模式）时触发，结果同样经 `fix_citations` 校验并写审计 `cloud_fallback`；接口脱敏 `cloud_api_key`（只返回 `cloud_api_key_set` 标志，前端密码框留空保持不变、可点“清除”）
+- 设置面板新增自动索引、回答缓存、云端兜底三组共 12 个字段（`config.json` 共 39 项）
+
+### 改进
+- 网页顶栏新增当前知识库提示（点击打开知识库面板）与“知识库”“备份”按钮；回答命中缓存时状态栏显示“来自回答缓存（相同问题 / 相似问 0.xx），用时 0.0s”，云端兜底时在回答下方提示
+- `webui.status()` 增加 `library`、`cache`、`cloud`、`auto_index`；`app.py --selftest` 增加知识库/备份接口、配置脱敏与状态字段检查
+- 解析与存储细节：CSV 输出改为语义化“列名：值”；`.gitignore` 忽略 `backups/`、`libraries/`、`libraries.json`、`extracted_images/`
+
+### 测试
+- 离线单元测试增至 55 项：新增回答缓存（精确/相似/指纹/ TTL/裁剪/清空、`agent_stream` 缓存命中）、备份恢复（往返、白名单拒绝、坏包、缺库、损坏库）、多知识库（创建/切换/重命名/删除、默认与活动库保护、重名 slug 去重、损坏注册表回退）、FTS5（分词检索、特殊字符转义、`_ensure_fts` 重建）、云端兜底（`_should_cloud` 各模式、请求构造、HTTP 错误、返回异常）、自动索引守卫（关闭/空库/节流）、解析增强（表格语义化、PDF 去噪、中文标题层级、图片导出）
+- 真实环境冒烟：`rag.py search`（FTS5 自动重建 21/21 片段）、`backup` / `backups` / `restore`、两次 `ask` 验证回答缓存秒回（0.0s）与相似问命中（0.922 / 0.943）；Web API 冒烟覆盖多库创建/切换/重命名/删除、备份恢复、缓存清空与配置脱敏
+
 ## dev 分支（2026-12-29）
 
 ### 架构拆分

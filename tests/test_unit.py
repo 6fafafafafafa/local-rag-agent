@@ -19,6 +19,7 @@ if ROOT not in sys.path:
 _TMP = tempfile.mkdtemp(prefix="rag_unit_")
 os.environ["RAG_DB"] = os.path.join(_TMP, "unit.db")
 os.environ["RAG_CONFIG"] = os.path.join(_TMP, "config.json")
+os.environ["RAG_NO_AUTO_INDEX"] = "1"
 with open(os.environ["RAG_CONFIG"], "w", encoding="utf-8") as _f:
     json.dump({}, _f)
 
@@ -99,14 +100,51 @@ class ParseTest(unittest.TestCase):
         self.assertNotIn("bad()", t)
         p = os.path.join(d, "a.csv")
         with open(p, "w", encoding="utf-8") as f:
-            f.write("a,b\n1,2\n")
-        self.assertIn("1,2", rag.read_text(p))
+            f.write("城市,住宿上限\n北京,650\n上海,600\n")
+        t = rag.read_text(p)
+        self.assertIn("城市：北京；住宿上限：650", t)
+        self.assertIn("城市：上海；住宿上限：600", t)
         p = os.path.join(d, "conf.json")
         with open(p, "w", encoding="utf-8") as f:
             f.write('{"住宿上限": 650}')
         self.assertIn("住宿上限", rag.read_text(p))
         self.assertIn(".json", rag.SUPPORTED_EXT)
         self.assertIn(".yaml", rag.SUPPORTED_EXT)
+
+    def test_table_pdf_and_heading_enhancements(self):
+        # 表格：首行表头 + 每行“列名：值”
+        rows = [["城市", "住宿上限", "餐补"], ["北京", "650", "120"], ["上海", "", "100"]]
+        out = rag.rows_to_text(rows)
+        self.assertIn("城市：北京；住宿上限：650；餐补：120", out)
+        self.assertIn("城市：上海；餐补：100", out)
+        self.assertNotIn("城市：城市", out)
+        # 无表头的单列数据原样输出
+        self.assertEqual(rag.rows_to_text([["a"], ["b"]]), "a\nb")
+        # PDF：去掉页码与跨页重复页眉页脚
+        pages = ["公司制度汇编\n第一章 总则\n正文一\n- 1 -",
+                 "公司制度汇编\n第二章 考勤\n正文二\n- 2 -",
+                 "公司制度汇编\n第三章 报销\n正文三\n- 3 -"]
+        cleaned = rag.clean_pdf_pages(pages)
+        self.assertTrue(all("公司制度汇编" not in t for t in cleaned))
+        self.assertTrue(all("- 1 -" not in t and "- 2 -" not in t for t in cleaned))
+        self.assertIn("第二章 考勤", cleaned[1])
+        # 中文编号标题识别
+        secs = rag.split_sections("第一章 总则\n\n内容A\n\n一、适用范围\n\n内容B\n\n1.1 细则\n\n内容C\n\n这是正文。\n不是标题")
+        self.assertEqual([h for h, _ in secs],
+                         ["第一章 总则", "第一章 总则 > 一、适用范围", "第一章 总则 > 一、适用范围 > 1.1 细则"])
+        self.assertIsNone(rag.plain_heading("这是正文。"))
+        # 内嵌图片导出（docx 的 word/media 下图片）
+        d = tempfile.mkdtemp(dir=_TMP)
+        import zipfile
+        p = os.path.join(d, "t.docx")
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("word/document.xml", "<w:document/>")
+            z.writestr("word/media/image1.png", b"\x89PNG\r\n\x1a\nfake")
+        out_dir = os.path.join(d, "imgs")
+        saved = rag.extract_images(p, out_dir)
+        self.assertEqual(len(saved), 1)
+        self.assertTrue(os.path.isfile(saved[0]))
+        self.assertTrue(saved[0].endswith("img_001.png"))
 
     def test_sections_and_chunks(self):
         text = "# 总则\n\n## 范围\n\n第一段。\n\n## 标准\n\n第二段。"
@@ -715,7 +753,21 @@ class WebSecurityTest(unittest.TestCase):
 
             self.assertEqual(call("/api/status")[0], 401)
             self.assertEqual(call("/api/status", headers={"X-RAG-Token": "wrong"})[0], 401)
-            self.assertEqual(call("/api/status", headers={"X-RAG-Token": tok})[0], 200)
+            code, st = call("/api/status", headers={"X-RAG-Token": tok})
+            self.assertEqual(code, 200)
+            self.assertIn("library", st)
+            self.assertIn("cache", st)
+            code, cg = call("/api/config", headers={"X-RAG-Token": tok})
+            self.assertEqual(code, 200)
+            self.assertEqual(cg["config"]["cloud_api_key"], "")
+            self.assertIn("cloud_api_key_set", cg["config"])
+            code, libs = call("/api/libraries", headers={"X-RAG-Token": tok})
+            self.assertEqual(code, 200)
+            self.assertTrue(libs["ok"])
+            self.assertTrue(any(x["id"] == "default" for x in libs["libraries"]))
+            code, baks = call("/api/backups", headers={"X-RAG-Token": tok})
+            self.assertEqual(code, 200)
+            self.assertTrue(baks["ok"])
             self.assertEqual(call("/api/sessions", {"action": "create"}, {"X-RAG-Token": tok, "Origin": "http://evil.example"})[0], 403)
             code, res = call("/api/sessions", {"action": "create"}, {"X-RAG-Token": tok, "Origin": base})
             self.assertEqual(code, 200)
@@ -723,6 +775,439 @@ class WebSecurityTest(unittest.TestCase):
             self.assertEqual(call("/api/sessions", {"action": "delete", "id": sid}, {"X-RAG-Token": tok})[0], 200)
         finally:
             srv.shutdown()
+
+
+class CacheTest(unittest.TestCase):
+    def _fresh_db(self):
+        from ragcore import store
+        db = os.path.join(_TMP, "cache_%s.db" % self._testMethodName)
+        for suf in ("", "-wal", "-shm"):
+            try:
+                os.remove(db + suf)
+            except OSError:
+                pass
+        con = store.connect(db)
+        con.close()
+        return db
+
+    def test_exact_hit_sig_and_ttl(self):
+        from ragcore import cache, store
+        db = self._fresh_db()
+        sig = "sigA"
+        self.assertTrue(cache.cache_put(db, "一线城市住宿标准是多少？", "650 元 [1]。",
+                                        [{"n": 1, "file": "a.md"}], ["search_docs"], sig,
+                                        embedding=[1.0, 0.0, 0.0], max_size=3))
+        # 标点/空白/大小写差异仍算同一问题
+        hit = cache.cache_get(db, "一线城市 住宿标准是多少", sig, ttl=3600)
+        self.assertIsNotNone(hit)
+        self.assertTrue(hit["exact"])
+        self.assertEqual(hit["answer"], "650 元 [1]。")
+        self.assertEqual(hit["sources"][0]["file"], "a.md")
+        st = cache.cache_stats(db)
+        self.assertEqual((st["count"], st["hits"]), (1, 1))
+        # 指纹不同（索引或模型变了）不命中
+        self.assertIsNone(cache.cache_get(db, "一线城市住宿标准是多少？", "sigB", ttl=3600))
+        # 超过 TTL 不命中（精确与相似都不命中）
+        con = store.connect(db)
+        con.execute("UPDATE answer_cache SET created_at = created_at - 7200")
+        con.commit()
+        con.close()
+        self.assertIsNone(cache.cache_get(db, "一线城市住宿标准是多少？", sig, ttl=60))
+        self.assertIsNone(cache.cache_get(db, "一线城市出差住宿上限？", sig, ttl=60,
+                                          embed_fn=lambda q: [1.0, 0.0, 0.0], sim=0.9))
+
+    def test_similar_question_and_embed_only_when_needed(self):
+        from ragcore import cache
+        db = self._fresh_db()
+        sig = "s"
+        cache.cache_put(db, "一线城市住宿标准是多少？", "650 元 [1]。", [], [], sig, embedding=[1.0, 0.0, 0.0])
+        calls = []
+
+        def emb(q):
+            calls.append(q)
+            return [1.0, 0.0, 0.0]
+
+        # 精确命中时不调用 embed_fn（避免加载向量模型）
+        hit = cache.cache_get(db, "一线城市住宿标准是多少", sig, ttl=3600, embed_fn=emb, sim=0.9)
+        self.assertTrue(hit and hit["exact"])
+        self.assertEqual(calls, [])
+        # 相似问命中
+        hit = cache.cache_get(db, "一线城市出差住宿上限？", sig, ttl=3600,
+                              embed_fn=lambda q: [0.98, 0.05, 0.0], sim=0.9)
+        self.assertIsNotNone(hit)
+        self.assertFalse(hit["exact"])
+        self.assertGreaterEqual(hit["sim"], 0.9)
+        self.assertEqual(hit["matched"], "一线城市住宿标准是多少？")
+        # 阈值过高 / 向量不相似 → 未命中
+        self.assertIsNone(cache.cache_get(db, "一线城市出差住宿上限？", sig, ttl=3600,
+                                          embed_fn=lambda q: [0.98, 0.05, 0.0], sim=0.999))
+        self.assertIsNone(cache.cache_get(db, "一线城市出差住宿上限？", sig, ttl=3600,
+                                          embed_fn=lambda q: [0.0, 1.0, 0.0], sim=0.9))
+        # sim=0 时只做精确匹配，不调用 embed_fn
+        calls.clear()
+        self.assertIsNone(cache.cache_get(db, "别的问题", sig, ttl=3600, embed_fn=emb, sim=0.0))
+        self.assertEqual(calls, [])
+
+    def test_overwrite_trim_and_clear(self):
+        from ragcore import cache
+        db = self._fresh_db()
+        cache.cache_put(db, "重复问题", "旧答案", [], [], "s")
+        cache.cache_put(db, "重复问题", "新答案", [], [], "s")
+        self.assertEqual(cache.cache_stats(db)["count"], 1)
+        self.assertEqual(cache.cache_get(db, "重复问题", "s", ttl=3600)["answer"], "新答案")
+        for i in range(5):
+            cache.cache_put(db, "问题%d" % i, "答案%d" % i, [], [], "s", max_size=3)
+        self.assertEqual(cache.cache_stats(db)["count"], 3)
+        self.assertIsNone(cache.cache_get(db, "问题0", "s", ttl=3600))
+        self.assertIsNotNone(cache.cache_get(db, "问题4", "s", ttl=3600))
+        self.assertEqual(cache.cache_clear(db), 3)
+        self.assertEqual(cache.cache_stats(db)["count"], 0)
+
+    def test_agent_stream_serves_from_cache(self):
+        from ragcore import cache
+        old_cache = rag.ANSWER_CACHE
+        try:
+            rag.ANSWER_CACHE = True
+            rag.clear_answer_cache()
+            sig = rag.cache_sig()
+            src = {"n": 1, "file": "a.md", "path": os.path.join(_TMP, "a.md"), "heading": "差旅",
+                   "seq": 0, "text": "一线城市 650 元", "score": 0.9, "kw": 0.8}
+            cache.cache_put(rag.DB_PATH, "一线城市住宿标准是多少？", "650 元 [1]。", [src], ["search_docs"], sig)
+            evs = list(rag.agent_stream("一线城市 住宿标准是多少"))
+            types = [e["type"] for e in evs]
+            self.assertIn("final", types)
+            fin = [e for e in evs if e["type"] == "final"][0]
+            self.assertTrue(fin.get("cached"))
+            self.assertTrue(fin.get("cache_exact"))
+            self.assertEqual(fin["answer"], "650 元 [1]。")
+            srcs = [e for e in evs if e["type"] == "sources"]
+            self.assertTrue(srcs and srcs[0].get("cached"))
+            self.assertTrue(any("命中回答缓存" in (e.get("message") or "") for e in evs if e["type"] == "status"))
+            # 有历史对话时不走缓存
+            self.assertFalse(bool(rag._prepare_history([])))
+        finally:
+            rag.ANSWER_CACHE = old_cache
+            rag.clear_answer_cache()
+
+
+class BackupTest(unittest.TestCase):
+    def setUp(self):
+        from ragcore import store
+        self.base = tempfile.mkdtemp(prefix="rag_bak_", dir=_TMP)
+        self.db = os.path.join(self.base, "rag.db")
+        con = store.connect(self.db)
+        con.execute("INSERT INTO docs(path, mtime, sha, chunk_count, size) VALUES(?,?,?,?,?)",
+                    ("/x/a.md", 1.0, "h", 1, 10))
+        con.execute("INSERT INTO chunks(doc_id, seq, heading, text, vec) VALUES(1, 0, '章节', '内容', ?)",
+                    (b"\x00\x00\x80\x3f",))
+        con.commit()
+        con.close()
+        self.cfg = os.path.join(self.base, "config.json")
+        with open(self.cfg, "w", encoding="utf-8") as f:
+            json.dump({"top_k": 5, "mark": "orig"}, f)
+        self.logdir = os.path.join(self.base, "logs")
+        os.makedirs(self.logdir)
+        with open(os.path.join(self.logdir, "audit.log"), "w", encoding="utf-8") as f:
+            f.write("x\n")
+
+    def test_create_list_and_restore(self):
+        from ragcore import backup, store
+        res = backup.create_backup(self.base, self.db, self.cfg, self.logdir)
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertTrue(os.path.isfile(res["path"]))
+        self.assertEqual((res["manifest"]["docs"], res["manifest"]["chunks"]), (1, 1))
+        lst = backup.list_backups(self.base)
+        self.assertEqual(len(lst), 1)
+        self.assertEqual(lst[0]["name"], res["name"])
+        self.assertEqual(lst[0]["docs"], 1)
+        # 改坏当前库与配置
+        con = store.connect(self.db)
+        con.execute("DELETE FROM chunks")
+        con.execute("DELETE FROM docs")
+        con.commit()
+        con.close()
+        with open(self.cfg, "w", encoding="utf-8") as f:
+            json.dump({"top_k": 9}, f)
+        # 只恢复知识库：配置保持不变，旧库留 .bak 文件
+        r2 = backup.restore_backup(self.base, self.db, self.cfg, res["name"], restore_config=False)
+        self.assertTrue(r2["ok"], r2.get("error"))
+        self.assertEqual((r2["docs"], r2["chunks"]), (1, 1))
+        self.assertFalse(r2["restored_config"])
+        with open(self.cfg, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["top_k"], 9)
+        self.assertTrue(any(n.startswith("rag.db.bak_") for n in os.listdir(self.base)))
+        # 再破坏，然后连同配置一起恢复（传绝对路径也支持）
+        con = store.connect(self.db)
+        con.execute("DELETE FROM docs")
+        con.commit()
+        con.close()
+        r3 = backup.restore_backup(self.base, self.db, self.cfg, res["path"], restore_config=True)
+        self.assertTrue(r3["ok"], r3.get("error"))
+        self.assertTrue(r3["restored_config"])
+        self.assertEqual(r3["docs"], 1)
+        with open(self.cfg, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["mark"], "orig")
+        self.assertTrue(any(n.startswith("config.json.bak_") for n in os.listdir(self.base)))
+
+    def test_reject_bad_archives(self):
+        import zipfile
+        from ragcore import backup
+        # 包含白名单外的文件
+        p1 = os.path.join(self.base, "evil.zip")
+        with zipfile.ZipFile(p1, "w") as z:
+            z.writestr("rag.db", b"x")
+            z.writestr("evil.txt", b"x")
+        r = backup.restore_backup(self.base, self.db, self.cfg, p1)
+        self.assertFalse(r["ok"])
+        self.assertIn("未知文件", r["error"])
+        # 不是 zip
+        p2 = os.path.join(self.base, "bad.zip")
+        with open(p2, "wb") as f:
+            f.write(b"not a zip")
+        r = backup.restore_backup(self.base, self.db, self.cfg, p2)
+        self.assertFalse(r["ok"])
+        self.assertIn("有效的备份", r["error"])
+        # 缺少 rag.db
+        p3 = os.path.join(self.base, "empty.zip")
+        with zipfile.ZipFile(p3, "w") as z:
+            z.writestr("manifest.json", "{}")
+        r = backup.restore_backup(self.base, self.db, self.cfg, p3)
+        self.assertFalse(r["ok"])
+        self.assertIn("没有 rag.db", r["error"])
+        # 不存在的备份
+        self.assertFalse(backup.restore_backup(self.base, self.db, self.cfg, "nope.zip")["ok"])
+        # 数据库损坏
+        p4 = os.path.join(self.base, "corrupt.zip")
+        with zipfile.ZipFile(p4, "w") as z:
+            z.writestr("rag.db", b"garbage-not-sqlite")
+        r = backup.restore_backup(self.base, self.db, self.cfg, p4)
+        self.assertFalse(r["ok"])
+
+
+class LibraryTest(unittest.TestCase):
+    def setUp(self):
+        from ragcore import store
+        self.base = tempfile.mkdtemp(prefix="rag_lib_", dir=_TMP)
+        self.default_db = os.path.join(self.base, "rag.db")
+        con = store.connect(self.default_db)
+        con.close()
+
+    def test_create_switch_rename_delete(self):
+        from ragcore import libraries as L
+        r = L.create_library(self.base, "财务资料", self.default_db)
+        self.assertTrue(r["ok"], r.get("error"))
+        lid = r["library"]["id"]
+        path = r["library"]["path"]
+        self.assertTrue(os.path.isfile(path))
+        self.assertTrue(path.startswith(os.path.join(self.base, "libraries")))
+        # 重名 / 空名 / 过长
+        self.assertFalse(L.create_library(self.base, "财务资料", self.default_db)["ok"])
+        self.assertFalse(L.create_library(self.base, "   ", self.default_db)["ok"])
+        self.assertFalse(L.create_library(self.base, "x" * 41, self.default_db)["ok"])
+        # 不同名称但英文 slug 相同时，自动加后缀，不会互相覆盖
+        r2 = L.create_library(self.base, "RAG 资料", self.default_db)
+        r3 = L.create_library(self.base, "RAG_资料", self.default_db)
+        self.assertTrue(r2["ok"], r2.get("error"))
+        self.assertTrue(r3["ok"], r3.get("error"))
+        self.assertNotEqual(r2["library"]["id"], r3["library"]["id"])
+        self.assertTrue(r3["library"]["id"].startswith(r2["library"]["id"]))
+        items = L.list_libraries(self.base, self.default_db, "default")
+        self.assertEqual([it["id"] for it in items], ["default", lid, r2["library"]["id"], r3["library"]["id"]])
+        self.assertTrue(items[0]["current"])
+        self.assertFalse(items[1]["current"])
+        # 切换
+        sw = L.switch_library(self.base, "财务资料", self.default_db)
+        self.assertTrue(sw["ok"])
+        self.assertEqual(sw["library"]["id"], lid)
+        self.assertEqual(L.load_registry(self.base, self.default_db)["active"], lid)
+        self.assertFalse(L.switch_library(self.base, "不存在的库", self.default_db)["ok"])
+        # 重命名
+        self.assertTrue(L.rename_library(self.base, lid, "财务档案", self.default_db)["ok"])
+        self.assertFalse(L.rename_library(self.base, "default", "财务档案", self.default_db)["ok"])
+        self.assertEqual(L.find_item(L.load_registry(self.base, self.default_db), "财务档案", self.default_db)["id"], lid)
+        # 默认库 / 当前活动库不可删
+        self.assertFalse(L.delete_library(self.base, "default", self.default_db, lid)["ok"])
+        self.assertFalse(L.delete_library(self.base, lid, self.default_db, lid)["ok"])
+        # 切回默认后可删，文件一并清理
+        self.assertTrue(L.switch_library(self.base, "default", self.default_db)["ok"])
+        dl = L.delete_library(self.base, lid, self.default_db, "default")
+        self.assertTrue(dl["ok"])
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(len(L.list_libraries(self.base, self.default_db, "default")), 3)
+
+    def test_corrupt_registry_falls_back_to_default(self):
+        from ragcore import libraries as L
+        with open(os.path.join(self.base, L.REG_NAME), "w", encoding="utf-8") as f:
+            f.write("{not json")
+        reg = L.load_registry(self.base, self.default_db)
+        self.assertEqual(reg["active"], "default")
+        self.assertEqual(len(reg["items"]), 1)
+        self.assertEqual(reg["items"][0]["id"], "default")
+
+
+class FtsTest(unittest.TestCase):
+    def test_fts_tokens_and_search(self):
+        from ragcore import store
+        db = os.path.join(_TMP, "fts_%s.db" % self._testMethodName)
+        for suf in ("", "-wal", "-shm"):
+            try:
+                os.remove(db + suf)
+            except OSError:
+                pass
+        con = store.connect(db)
+        try:
+            self.assertTrue(store.has_fts(con))
+            rows = [
+                (1, rag._fts_tokens("第一章 总则\n一线城市出差住宿每晚上限 650 元")),
+                (2, rag._fts_tokens("第二章 报销\n市内交通费每天 80 元，需附发票")),
+                (3, rag._fts_tokens("第三章 餐补\n每人每天餐补 100 元")),
+            ]
+            self.assertTrue(store.rebuild_fts(con, rows))
+            con.commit()
+            ids = store.fts_search(con, rag._fts_match_expr(rag.tokenize("住宿标准")))
+            self.assertIn(1, ids)
+            ids = store.fts_search(con, rag._fts_match_expr(rag.tokenize("餐补 发票")))
+            self.assertEqual(set(ids), {2, 3})
+            self.assertEqual(store.fts_search(con, ""), [])
+            # 含 FTS 特殊字符的词项也能安全查询（引号转义）
+            self.assertIsNotNone(store.fts_search(con, rag._fts_match_expr({'a-b', 'x"y', "NEAR", "OR"})))
+            # _ensure_fts 会按签名重建并记录 fts_sig
+            self.assertTrue(rag._ensure_fts(con, ("sig1",)))
+            self.assertEqual(store.get_meta(con, "fts_sig"), "sig1")
+            self.assertTrue(rag._ensure_fts(con, ("sig1",)))
+        finally:
+            con.close()
+
+
+class CloudTest(unittest.TestCase):
+    def test_should_cloud_modes(self):
+        keys = ("CLOUD_FALLBACK", "CLOUD_BASE_URL", "CLOUD_MODEL", "CLOUD_MODE")
+        old = {k: getattr(rag, k) for k in keys}
+        try:
+            rag.CLOUD_FALLBACK = False
+            rag.CLOUD_BASE_URL = "https://api.example.com/v1"
+            rag.CLOUD_MODEL = "m"
+            rag.CLOUD_MODE = "refusal"
+            src = [{"path": "/x/a.md", "heading": "h", "text": "t"}]
+            self.assertFalse(rag.cloud_configured())
+            self.assertFalse(rag._should_cloud("q", "资料库中没有找到相关内容", src, False))
+            rag.CLOUD_FALLBACK = True
+            self.assertTrue(rag.cloud_configured())
+            # refusal：拒答 / 无引用 才兜底
+            self.assertTrue(rag._should_cloud("q", "资料库中没有找到相关内容", src, False))
+            self.assertTrue(rag._should_cloud("q", "没有引用的回答", src, False))
+            self.assertFalse(rag._should_cloud("q", "答案 650 元 [1]。", src, False))
+            # 没有检索到片段时不兜底（always 除外）
+            self.assertFalse(rag._should_cloud("q", "资料库中没有找到相关内容", [], False))
+            rag.CLOUD_MODE = "always"
+            self.assertTrue(rag._should_cloud("q", "答案 650 元 [1]。", [], False))
+            rag.CLOUD_MODE = "long"
+            self.assertFalse(rag._should_cloud("q", "答案 650 元 [1]。", src, False))
+            self.assertTrue(rag._should_cloud("q", "答案 650 元 [1]。", src, True))
+            rag.CLOUD_BASE_URL = ""
+            self.assertFalse(rag.cloud_configured())
+        finally:
+            for k, v in old.items():
+                setattr(rag, k, v)
+
+    def test_cloud_chat_request_and_errors(self):
+        import io
+        import urllib.error
+        from unittest import mock
+        keys = ("CLOUD_FALLBACK", "CLOUD_BASE_URL", "CLOUD_MODEL", "CLOUD_API_KEY", "CLOUD_TIMEOUT")
+        old = {k: getattr(rag, k) for k in keys}
+        captured = {}
+
+        class Resp:
+            def __init__(self, payload):
+                self._b = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+            def read(self):
+                return self._b
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            captured.update(url=req.full_url, auth=req.headers.get("Authorization"),
+                            body=json.loads(req.data.decode("utf-8")), timeout=timeout)
+            return Resp({"choices": [{"message": {"content": "云端回答：650 元 [1]。"}}]})
+
+        try:
+            rag.CLOUD_FALLBACK = True
+            rag.CLOUD_BASE_URL = "https://api.example.com/v1"
+            rag.CLOUD_MODEL = "gpt-x"
+            rag.CLOUD_API_KEY = "sk-test"
+            rag.CLOUD_TIMEOUT = 12
+            with mock.patch.object(rag.urllib.request, "urlopen", fake_urlopen):
+                out = rag.cloud_chat("住宿标准是多少", [{"path": "/d/a.md", "heading": "差旅", "text": "一线城市 650 元"}])
+            self.assertIn("650", out)
+            self.assertEqual(captured["url"], "https://api.example.com/v1/chat/completions")
+            self.assertEqual(captured["auth"], "Bearer sk-test")
+            self.assertEqual(captured["timeout"], 12)
+            self.assertEqual(captured["body"]["model"], "gpt-x")
+            self.assertFalse(captured["body"]["stream"])
+            user_msg = captured["body"]["messages"][-1]["content"]
+            self.assertIn("【资料片段】", user_msg)
+            self.assertIn("[1]", user_msg)
+            self.assertIn("【问题】住宿标准是多少", user_msg)
+            # 未开启时不发请求
+            rag.CLOUD_FALLBACK = False
+            with self.assertRaises(RuntimeError):
+                rag.cloud_chat("q", [])
+            rag.CLOUD_FALLBACK = True
+
+            # HTTP 错误
+            def boom(req, timeout=None):
+                raise urllib.error.HTTPError(req.full_url, 500, "err", {}, io.BytesIO(b"server boom"))
+
+            with mock.patch.object(rag.urllib.request, "urlopen", boom):
+                with self.assertRaises(RuntimeError) as cm:
+                    rag.cloud_chat("q", [])
+            self.assertIn("HTTP 500", str(cm.exception))
+            # 返回格式无法识别
+            with mock.patch.object(rag.urllib.request, "urlopen", lambda req, timeout=None: Resp({"oops": 1})):
+                with self.assertRaises(RuntimeError):
+                    rag.cloud_chat("q", [])
+        finally:
+            for k, v in old.items():
+                setattr(rag, k, v)
+
+
+class AutoIndexTest(unittest.TestCase):
+    def test_tick_guards(self):
+        import time
+        import webui
+        old_auto = rag.AUTO_INDEX
+        old_db = rag.DB_PATH
+        with webui._AUTO_LOCK:
+            saved = dict(webui._AUTO_STATE)
+        try:
+            rag.AUTO_INDEX = False
+            self.assertEqual(webui.auto_index_tick(now=1000.0), "skip")
+            self.assertFalse(webui.auto_index_state()["enabled"])
+            # 空库（从未索引过）不自动触发全量索引
+            rag.DB_PATH = os.path.join(_TMP, "auto_empty.db")
+            for suf in ("", "-wal", "-shm"):
+                try:
+                    os.remove(rag.DB_PATH + suf)
+                except OSError:
+                    pass
+            rag.AUTO_INDEX = True
+            with webui._AUTO_LOCK:
+                webui._AUTO_STATE.update(next_check=0, fail_streak=0)
+            now = time.time()
+            self.assertEqual(webui.auto_index_tick(now=now), "clean")
+            # 节流：未到下次检查时间直接跳过
+            self.assertEqual(webui.auto_index_tick(now=now), "skip")
+        finally:
+            rag.AUTO_INDEX = old_auto
+            rag.DB_PATH = old_db
+            with webui._AUTO_LOCK:
+                webui._AUTO_STATE.update(saved)
 
 
 if __name__ == "__main__":

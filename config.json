@@ -25,5 +25,17 @@
   "route_extra_chat_words": "",
   "ignore_patterns": "*.key,*.pem,*.p12,*.pfx,*.env,.env*,*.kdbx,*.keystore,id_rsa*,*secret*,*password*,*credential*",
   "audit_max_bytes": 2000000,
-  "audit_mask": true
+  "audit_mask": true,
+  "auto_index": true,
+  "auto_index_interval": 300,
+  "answer_cache": true,
+  "answer_cache_ttl": 86400,
+  "answer_cache_size": 128,
+  "answer_cache_sim": 0.9,
+  "cloud_fallback": false,
+  "cloud_base_url": "",
+  "cloud_api_key": "",
+  "cloud_model": "gpt-4o-mini",
+  "cloud_mode": "refusal",
+  "cloud_timeout": 60
 }

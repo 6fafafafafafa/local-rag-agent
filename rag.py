@@ -7,6 +7,10 @@
   python rag.py ask "问题"       检索 + 小模型带引用作答
   python rag.py search "问题"    只看召回片段，不调用生成模型（最快）
   python rag.py list             列出已索引的文件
+  python rag.py lib list         多知识库：list / create / switch / rename / delete
+  python rag.py backup|backups|restore   备份 / 列出备份 / 从备份恢复
+  python rag.py cache [--clear]  查看或清空回答缓存
+  python rag.py images 文件 [输出目录]   导出文档内嵌图片
 
 支持格式：.txt / .md / .docx / .pdf（pypdf）/ .xlsx（openpyxl）/ .xls（xlrd）/ .pptx / .csv / .tsv / .html；txt 自动识别 UTF-8 与 GBK。
 依赖：本机 Ollama 已安装 qwen3.5:4b（生成）与 bge-m3（向量）。
@@ -15,6 +19,7 @@
 """
 import argparse
 import array
+import hashlib
 import json
 import math
 import os
@@ -26,6 +31,9 @@ import urllib.error
 import urllib.request
 
 import mcp_client
+from ragcore import backup as _backup
+from ragcore import cache as _cache
+from ragcore import libraries as _libraries
 from ragcore import parsing as _parsing
 from ragcore import security as _security
 from ragcore import sessions as _sessions
@@ -42,6 +50,7 @@ if getattr(sys, "frozen", False):
 else:
     HERE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("RAG_DB") or os.path.join(HERE, "rag.db")
+_DEFAULT_DB_PATH = DB_PATH
 CONFIG_PATH = os.environ.get("RAG_CONFIG") or os.path.join(HERE, "config.json")
 LOG_DIR = os.path.join(HERE, "logs")
 DEFAULT_CONFIG = {
@@ -72,6 +81,18 @@ DEFAULT_CONFIG = {
     "ignore_patterns": _security.DEFAULT_IGNORE_PATTERNS,
     "audit_max_bytes": 2000000,
     "audit_mask": True,
+    "auto_index": True,
+    "auto_index_interval": 300,
+    "answer_cache": True,
+    "answer_cache_ttl": 86400,
+    "answer_cache_size": 128,
+    "answer_cache_sim": 0.90,
+    "cloud_fallback": False,
+    "cloud_base_url": "",
+    "cloud_api_key": "",
+    "cloud_model": "gpt-4o-mini",
+    "cloud_mode": "refusal",
+    "cloud_timeout": 60,
 }
 _INT_RANGES = {
     "top_k": (1, 20),
@@ -86,14 +107,21 @@ _INT_RANGES = {
     "long_answer_chars": (100, 4000),
     "mcp_timeout": (5, 300),
     "audit_max_bytes": (10000, 100000000),
+    "auto_index_interval": (30, 86400),
+    "answer_cache_ttl": (60, 2592000),
+    "answer_cache_size": (8, 1000),
+    "cloud_timeout": (5, 300),
 }
-_FLOAT_RANGES = {"temperature": (0.0, 1.5), "route_sim_threshold": (0.3, 0.9)}
+_FLOAT_RANGES = {"temperature": (0.0, 1.5), "route_sim_threshold": (0.3, 0.9),
+                 "answer_cache_sim": (0.0, 0.99)}
 _ROUTE_MODES = ("hybrid", "rules", "model")
+_CLOUD_MODES = ("refusal", "long", "always")
 _STR_KEYS = ("chat_model", "embed_model", "default_dir", "keep_alive", "system_prompt",
              "agent_system_prompt", "chat_system_prompt", "route_mode",
-             "route_extra_doc_words", "route_extra_chat_words", "ignore_patterns")
-_BOOL_KEYS = ("audit_log", "audit_mask")
-_ALLOW_EMPTY = ("ignore_patterns",)   # 允许显式留空（表示不忽略任何文件）
+             "route_extra_doc_words", "route_extra_chat_words", "ignore_patterns",
+             "cloud_base_url", "cloud_api_key", "cloud_model", "cloud_mode")
+_BOOL_KEYS = ("audit_log", "audit_mask", "auto_index", "answer_cache", "cloud_fallback")
+_ALLOW_EMPTY = ("ignore_patterns", "cloud_base_url", "cloud_api_key")   # 允许显式留空
 _KEEP_ALIVE_RE = re.compile(r"^(-1|0|\d+[smh]?)$")
 SUPPORTED_EXT = set(_parsing.SUPPORTED_EXT)
 
@@ -211,9 +239,16 @@ def validate_config(user):
                 cfg[k] = str(v)
             elif k == "ignore_patterns":
                 cfg[k] = str(v).strip()
+            elif k in _ALLOW_EMPTY:
+                cfg[k] = s
             elif k == "route_mode":
                 if s.lower() not in _ROUTE_MODES:
                     errs.append("route_mode 只能是 hybrid / rules / model")
+                    continue
+                cfg[k] = s.lower()
+            elif k == "cloud_mode":
+                if s.lower() not in _CLOUD_MODES:
+                    errs.append("cloud_mode 只能是 refusal / long / always")
                     continue
                 cfg[k] = s.lower()
             elif k == "keep_alive":
@@ -238,6 +273,8 @@ def apply_config(cfg):
     global LONG_ANSWER_CHARS, MCP_TIMEOUT, AUDIT_LOG, SYSTEM_PROMPT, AGENT_SYSTEM_PROMPT, CHAT_SYSTEM_PROMPT
     global ROUTE_MODE, ROUTE_SIM_THRESHOLD, ROUTE_EXTRA_DOC_WORDS, ROUTE_EXTRA_CHAT_WORDS
     global IGNORE_PATTERNS, AUDIT_MAX_BYTES, AUDIT_MASK
+    global AUTO_INDEX, AUTO_INDEX_INTERVAL, ANSWER_CACHE, ANSWER_CACHE_TTL, ANSWER_CACHE_SIZE, ANSWER_CACHE_SIM
+    global CLOUD_FALLBACK, CLOUD_BASE_URL, CLOUD_API_KEY, CLOUD_MODEL, CLOUD_MODE, CLOUD_TIMEOUT
     CONFIG = dict(cfg)
     CHAT_MODEL = str(cfg["chat_model"])
     EMBED_MODEL = str(cfg["embed_model"])
@@ -266,6 +303,18 @@ def apply_config(cfg):
     IGNORE_PATTERNS = _security.parse_patterns(cfg.get("ignore_patterns", _security.DEFAULT_IGNORE_PATTERNS))
     AUDIT_MAX_BYTES = int(cfg.get("audit_max_bytes", 2000000))
     AUDIT_MASK = bool(cfg.get("audit_mask", True))
+    AUTO_INDEX = bool(cfg.get("auto_index", True))
+    AUTO_INDEX_INTERVAL = int(cfg.get("auto_index_interval", 300))
+    ANSWER_CACHE = bool(cfg.get("answer_cache", True))
+    ANSWER_CACHE_TTL = int(cfg.get("answer_cache_ttl", 86400))
+    ANSWER_CACHE_SIZE = int(cfg.get("answer_cache_size", 128))
+    ANSWER_CACHE_SIM = float(cfg.get("answer_cache_sim", 0.90))
+    CLOUD_FALLBACK = bool(cfg.get("cloud_fallback", False))
+    CLOUD_BASE_URL = str(cfg.get("cloud_base_url") or "").strip()
+    CLOUD_API_KEY = str(cfg.get("cloud_api_key") or "").strip()
+    CLOUD_MODEL = str(cfg.get("cloud_model") or "gpt-4o-mini").strip()
+    CLOUD_MODE = str(cfg.get("cloud_mode") or "refusal").lower()
+    CLOUD_TIMEOUT = int(cfg.get("cloud_timeout", 60))
     _QV_CACHE.clear()
     del _QV_CACHE_ORDER[:]
 
@@ -296,6 +345,27 @@ EMBED_BATCH = 16
 _QV_CACHE = {}          # 查询向量缓存：key=(embed_model, query) -> 向量
 _QV_CACHE_ORDER = []
 apply_config(load_config())
+
+
+def _init_library():
+    """启动时按 libraries.json 的 active 选择知识库（默认库为 rag.db；RAG_DB 环境变量优先）。"""
+    global DB_PATH
+    if os.environ.get("RAG_DB"):
+        return
+    try:
+        reg = _libraries.load_registry(HERE, _DEFAULT_DB_PATH)
+        act = reg.get("active") or _libraries.DEFAULT_ID
+        if act and act != _libraries.DEFAULT_ID:
+            it = _libraries.find_item(reg, act, _DEFAULT_DB_PATH)
+            if it:
+                p = _libraries.library_path(HERE, it, _DEFAULT_DB_PATH)
+                if os.path.isfile(p):
+                    DB_PATH = p
+    except Exception:
+        pass
+
+
+_init_library()
 _ollama_lock = threading.RLock()   # 串行化 embed 与 chat，避免两个模型同时驻留显存
 
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -427,6 +497,20 @@ def read_text(path):
 
 split_sections = _parsing.split_sections
 sha1_file = _parsing.sha1_file
+rows_to_text = _parsing.rows_to_text
+clean_pdf_pages = _parsing.clean_pdf_pages
+plain_heading = _parsing.plain_heading
+
+
+def extract_images(path, out_dir=None):
+    """导出文档内嵌图片（docx/pptx/xlsx/pdf）到 extracted_images/<文件名>/，返回保存路径列表。"""
+    p = os.path.abspath(str(path or "").strip().strip('"'))
+    if not os.path.isfile(p):
+        return []
+    if not out_dir:
+        stem = re.sub(r"[^\w\u4e00-\u9fff.-]+", "_", os.path.splitext(os.path.basename(p))[0])[:60] or "doc"
+        out_dir = os.path.join(HERE, "extracted_images", stem)
+    return _parsing.extract_images(p, out_dir)
 
 
 def chunk_body(body, size=None, overlap=None):
@@ -936,34 +1020,66 @@ def _embed_query(query):
 # 每次提问不再从 SQLite 全量加载并重新分词：首次加载时预计算每段的词项集合、向量模长与
 # token -> 片段下标 的倒排表；索引内容签名变化（重建 / 重索引 / 删除）后自动失效。
 
-_CHUNK_CACHE = {"sig": None, "chunks": [], "inv": {}}
+_CHUNK_CACHE = {"sig": None, "chunks": [], "inv": {}, "mat": None, "dim": 0, "idmap": {}, "fts": False}
 _CHUNK_CACHE_LOCK = threading.Lock()
 
 
 def clear_cache():
-    """清空片段 / 倒排缓存（索引、单文件重索引或删除后调用）。"""
+    """清空片段 / 倒排 / 向量矩阵缓存（索引、单文件重索引、删除或切换知识库后调用）。"""
     with _CHUNK_CACHE_LOCK:
-        _CHUNK_CACHE.update(sig=None, chunks=[], inv={})
+        _CHUNK_CACHE.update(sig=None, chunks=[], inv={}, mat=None, dim=0, idmap={}, fts=False)
+
+
+def _fts_tokens(text):
+    return " ".join(sorted(tokenize(text)))
+
+
+def _ensure_fts(con, sig):
+    """确保 FTS5 表与当前片段一致（签名变化时整体重建）。返回是否可用。"""
+    if not _store.has_fts(con):
+        return False
+    sig_s = "|".join(str(x) for x in sig)
+    if _store.get_meta(con, "fts_sig", "") == sig_s:
+        try:
+            cnt = con.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0]
+            total = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            if cnt == total:
+                return True
+        except Exception:
+            pass
+    rows = con.execute("SELECT c.id, c.heading, c.text FROM chunks c").fetchall()
+    ok = _store.rebuild_fts(con, [(cid, _fts_tokens((h or "") + "\n" + t)) for cid, h, t in rows])
+    if ok:
+        _store.set_meta_kv(con, "fts_sig", sig_s)
+        con.commit()
+    return bool(ok)
 
 
 def _cached_index(con):
-    """返回 (chunks, inv)。chunks 每项带 _toks / _htoks / _norm 预计算字段；inv 为 token -> 片段下标列表。"""
+    """返回 (chunks, inv)。chunks 每项带 _norm / _off（在扁平向量矩阵中的偏移）预计算字段。
+    FTS5 可用时关键词候选走全文索引（不建内存倒排，省内存）；不可用时退回 token -> 下标 倒排表。"""
     sig = _store.chunks_sig(DB_PATH, con)
     with _CHUNK_CACHE_LOCK:
         if _CHUNK_CACHE["sig"] == sig and _CHUNK_CACHE["chunks"]:
             return _CHUNK_CACHE["chunks"], _CHUNK_CACHE["inv"]
     chunks = load_chunks(con)
     inv = {}
+    mat = array.array("f")
+    idmap = {}
     use_sp = hasattr(math, "sumprod")
+    fts = _ensure_fts(con, sig)
     for i, c in enumerate(chunks):
-        toks = tokenize(c["heading"] + "\n" + c["text"])
-        c["_toks"] = toks
-        c["_htoks"] = tokenize(c["heading"] or "")
-        c["_norm"] = math.sqrt(math.sumprod(c["vec"], c["vec"]) if use_sp else sum(x * x for x in c["vec"]))
-        for t in toks:
-            inv.setdefault(t, []).append(i)
+        v = c["vec"]
+        c["_off"] = len(mat)
+        mat.extend(v)
+        c["_norm"] = math.sqrt(math.sumprod(v, v) if use_sp else sum(x * x for x in v))
+        idmap[c["id"]] = i
+        if not fts:
+            for t in tokenize(c["heading"] + "\n" + c["text"]):
+                inv.setdefault(t, []).append(i)
     with _CHUNK_CACHE_LOCK:
-        _CHUNK_CACHE.update(sig=sig, chunks=chunks, inv=inv)
+        _CHUNK_CACHE.update(sig=sig, chunks=chunks, inv=inv, mat=mat,
+                            dim=len(chunks[0]["vec"]) if chunks else 0, idmap=idmap, fts=fts)
     return chunks, inv
 
 
@@ -971,39 +1087,83 @@ def _public_chunk(c):
     return {k: v for k, v in c.items() if not k.startswith("_")}
 
 
-def retrieve(query, k=None, scope=None):
-    k = TOP_K if k is None else k
-    con = connect()
-    chunks, inv = _cached_index(con)
-    if scope:
-        s = str(scope).strip().lower()
-        idxs = [i for i, c in enumerate(chunks) if s in c["path"].lower()]
-    else:
-        idxs = list(range(len(chunks)))
-    if not idxs:
-        if scope:
-            return []
-        raise RuntimeError("索引为空，请先索引资料（python rag.py index 目录 或界面点“重建索引”）")
-    qv = array.array("f", _embed_query(query))
+def _fts_match_expr(qt):
+    """把查询词项转成 FTS5 MATCH 表达式（每个词项加引号，OR 连接）。"""
+    parts = []
+    for t in sorted(qt):
+        t2 = str(t).replace('"', '""')
+        if t2:
+            parts.append('"%s"' % t2)
+    return " OR ".join(parts)
+
+
+def _vec_scores(qv, chunks, mat, dim, idxs):
+    """计算 idxs 中各片段与查询向量的余弦相似度，返回 {下标: 分数}。
+    向量存于一个扁平 array，逐段 memoryview 切片用 math.sumprod 点积，避免为每段建临时数组。"""
+    out = {}
     use_sp = hasattr(math, "sumprod")
     qn = math.sqrt(math.sumprod(qv, qv) if use_sp else sum(x * x for x in qv))
-    qt = tokenize(query)
-    qnum = {t for t in qt if any(ch.isdigit() for ch in t)}
-    cand = set()
-    for t in qt:
-        cand.update(inv.get(t, ()))
-    vs, ks = {}, {}
+    if not qn or not dim or mat is None:
+        return {i: 0.0 for i in idxs}
+    mv = memoryview(mat)
     for i in idxs:
         c = chunks[i]
         norm = c["_norm"]
-        if qn and norm:
-            dot = math.sumprod(qv, c["vec"]) if use_sp else sum(x * y for x, y in zip(qv, c["vec"]))
-            vs[i] = dot / (qn * norm)
+        if not norm:
+            out[i] = 0.0
+            continue
+        off = c["_off"]
+        seg = mv[off:off + dim]
+        dot = math.sumprod(qv, seg) if use_sp else sum(x * y for x, y in zip(qv, seg))
+        out[i] = dot / (qn * norm)
+    return out
+
+
+def retrieve(query, k=None, scope=None):
+    k = TOP_K if k is None else k
+    con = connect()
+    try:
+        chunks, inv = _cached_index(con)
+        if scope:
+            s = str(scope).strip().lower()
+            idxs = [i for i, c in enumerate(chunks) if s in c["path"].lower()]
         else:
-            vs[i] = 0.0
+            idxs = list(range(len(chunks)))
+        if not idxs:
+            if scope:
+                return []
+            raise RuntimeError("索引为空，请先索引资料（python rag.py index 目录 或界面点“重建索引”）")
+        qv = array.array("f", _embed_query(query))
+        qt = tokenize(query)
+        qnum = {t for t in qt if any(ch.isdigit() for ch in t)}
+        fts = bool(_CHUNK_CACHE.get("fts"))
+        idmap = _CHUNK_CACHE.get("idmap") or {}
+        cand = set()
+        if fts and qt:
+            ids = _store.fts_search(con, _fts_match_expr(qt), limit=max(4000, len(chunks)))
+            if ids is None:
+                fts = False
+            else:
+                cand = {idmap[cid] for cid in ids if cid in idmap}
+        if not fts:
+            for t in qt:
+                cand.update(inv.get(t, ()))
+    finally:
+        con.close()
+    mat = _CHUNK_CACHE.get("mat")
+    dim = _CHUNK_CACHE.get("dim") or 0
+    vs = _vec_scores(qv, chunks, mat, dim, idxs)
+    ks = {}
+    for i in idxs:
+        c = chunks[i]
         if qt and i in cand:
-            hit = len(qt & c["_toks"])
-            ks[i] = (hit + 0.5 * len(qt & c["_htoks"]) + 0.5 * len(qnum & c["_toks"])) / len(qt)
+            toks = c.get("_toks")
+            if toks is None:
+                toks = tokenize(c["heading"] + "\n" + c["text"])
+                c["_toks"] = toks
+                c["_htoks"] = tokenize(c["heading"] or "")
+            htoks = c.get("_htoks") or set()
+            ks[i] = (len(qt & toks) + 0.5 * len(qt & htoks) + 0.5 * len(qnum & toks)) / len(qt)
         else:
             ks[i] = 0.0
     by_vec = sorted(idxs, key=lambda i: (-vs[i], i))
@@ -1661,6 +1821,231 @@ def _fixed_answer(question, top, long_answer=False, strict=False, no_evidence=Fa
     return ((r.get("message") or {}).get("content") or "").strip()
 
 
+# ---------- 回答缓存 ----------
+
+def cache_sig():
+    """回答缓存指纹：索引内容签名 + 生成/向量模型 + 召回数 + 分流模式；索引或模型变化后旧缓存自动失效。"""
+    con = connect()
+    try:
+        sig = _store.chunks_sig(DB_PATH, con)
+    finally:
+        con.close()
+    raw = json.dumps([sig, CHAT_MODEL, EMBED_MODEL, TOP_K, ROUTE_MODE, SEARCH_BUDGET_CHARS], ensure_ascii=False)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def _cache_lookup(question):
+    if not ANSWER_CACHE:
+        return None
+    try:
+        sig = cache_sig()
+    except Exception:
+        return None
+    embed_fn = _embed_query if (ANSWER_CACHE_SIM and ANSWER_CACHE_SIM > 0) else None
+    try:
+        return _cache.cache_get(DB_PATH, question, sig, ttl=ANSWER_CACHE_TTL,
+                                embed_fn=embed_fn, sim=ANSWER_CACHE_SIM)
+    except Exception:
+        return None
+
+
+def _cache_store(question, answer, sources, tools):
+    if not ANSWER_CACHE:
+        return False
+    try:
+        sig = cache_sig()
+        emb = _QV_CACHE.get((EMBED_MODEL, question))
+        if emb is None and ANSWER_CACHE_SIM and ANSWER_CACHE_SIM > 0:
+            # 工具调用里的检索词可能被模型改写过，原始问题的向量未必在缓存里；补算一次供“相似问”复用
+            try:
+                emb = _embed_query(question)
+            except Exception:
+                emb = None
+        return _cache.cache_put(DB_PATH, question, answer, sources, tools, sig,
+                                embedding=emb, max_size=ANSWER_CACHE_SIZE)
+    except Exception:
+        return False
+
+
+def answer_cache_stats():
+    try:
+        return _cache.cache_stats(DB_PATH)
+    except Exception:
+        return {"count": 0, "hits": 0, "latest": 0}
+
+
+def clear_answer_cache():
+    try:
+        n = _cache.cache_clear(DB_PATH)
+    except Exception:
+        n = 0
+    audit("cache_clear", removed=n)
+    return n
+
+
+# ---------- 云端模型兜底（OpenAI 兼容接口，默认关闭） ----------
+
+def cloud_configured():
+    return bool(CLOUD_FALLBACK and CLOUD_BASE_URL and CLOUD_MODEL)
+
+
+def _should_cloud(question, fixed, sources, long_answer=False):
+    """判断是否把本次回答交给云端模型兜底（仅对资料类问题；需显式开启 cloud_fallback）。"""
+    if not cloud_configured():
+        return False
+    if CLOUD_MODE == "always":
+        return True
+    if not sources:
+        return False   # 没有检索到片段时不让云端凭空回答（always 模式除外）
+    bad = (not fixed) or _is_refusal(fixed) or (bool(sources) and not re.search(r"\[\d+\]", fixed))
+    if CLOUD_MODE == "refusal":
+        return bad
+    if CLOUD_MODE == "long":
+        return bad or bool(long_answer)
+    return False
+
+
+def _cloud_messages(question, top, hist=None, long_answer=False):
+    parts = []
+    for i, c in enumerate(top or [], 1):
+        parts.append("[%d] 文件：%s｜章节：%s\n%s" % (i, rel(c["path"]), c.get("heading") or "正文", c["text"]))
+    sys_p = ("你是一个本地资料检索助手。只能依据用户给出的【资料片段】回答，不得使用片段以外的知识。"
+             "每个结论后用 [编号] 标注来源，例如 [1][2]；只有所有片段都确实不涉及问题时才回答“资料库中没有找到相关内容”。"
+             "输出纯文本，不要使用 Markdown 记号；回答简洁，使用中文。")
+    if long_answer:
+        sys_p += "用户要求展开说明，可适当放宽字数并分条说明。"
+    user = ""
+    if parts:
+        user += "【资料片段】\n" + "\n\n".join(parts) + "\n\n"
+    user += "【问题】" + question
+    msgs = [{"role": "system", "content": sys_p}]
+    for m in (hist or [])[-4:]:
+        msgs.append({"role": m.get("role", "user"), "content": str(m.get("content") or "")[:800]})
+    msgs.append({"role": "user", "content": user})
+    return msgs
+
+
+def cloud_chat(question, top, hist=None, long_answer=False):
+    """调用 OpenAI 兼容的 /chat/completions 接口，返回回答文本；失败抛出异常。"""
+    if not cloud_configured():
+        raise RuntimeError("未配置云端模型（cloud_fallback / cloud_base_url / cloud_model）")
+    url = CLOUD_BASE_URL.rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url += "/chat/completions"
+    payload = {"model": CLOUD_MODEL, "messages": _cloud_messages(question, top, hist, long_answer),
+               "temperature": 0.2, "stream": False}
+    headers = {"Content-Type": "application/json"}
+    if CLOUD_API_KEY:
+        headers["Authorization"] = "Bearer " + CLOUD_API_KEY
+    req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                                 headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=CLOUD_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace")[:200]
+        except Exception:
+            pass
+        raise RuntimeError("云端接口返回 HTTP %s %s" % (e.code, detail))
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError("云端接口错误：%s" % str(data["error"])[:200])
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except Exception:
+        raise RuntimeError("云端接口返回格式无法识别")
+    return str(content or "").strip()
+
+
+# ---------- 多知识库 ----------
+
+def library_info():
+    try:
+        reg = _libraries.load_registry(HERE, _DEFAULT_DB_PATH)
+        cur_path = os.path.normcase(os.path.abspath(DB_PATH))
+        for it in reg.get("items", []):
+            p = _libraries.library_path(HERE, it, _DEFAULT_DB_PATH)
+            if os.path.normcase(os.path.abspath(p)) == cur_path:
+                return {"id": it["id"], "name": it.get("name") or it["id"], "path": p}
+    except Exception:
+        pass
+    return {"id": _libraries.DEFAULT_ID, "name": _libraries.DEFAULT_NAME, "path": DB_PATH}
+
+
+def list_libraries():
+    cur = library_info()
+    try:
+        items = _libraries.list_libraries(HERE, _DEFAULT_DB_PATH, cur.get("id"))
+    except Exception:
+        items = []
+    return {"current": cur, "libraries": items}
+
+
+def create_library(name, switch=False):
+    res = _libraries.create_library(HERE, name, _DEFAULT_DB_PATH)
+    if res.get("ok"):
+        audit("library_create", name=name)
+        if switch:
+            sw = switch_library(res["library"]["id"])
+            res["switched"] = bool(sw.get("ok"))
+    return res
+
+
+def switch_library(ident):
+    """切换当前知识库：更新 DB_PATH、清空片段缓存（会话与缓存随库切换）。"""
+    global DB_PATH
+    res = _libraries.switch_library(HERE, ident, _DEFAULT_DB_PATH)
+    if not res.get("ok"):
+        return res
+    DB_PATH = res["library"]["path"]
+    clear_cache()
+    audit("library_switch", id=res["library"]["id"], name=res["library"]["name"])
+    return res
+
+
+def rename_library(ident, new_name):
+    res = _libraries.rename_library(HERE, ident, new_name, _DEFAULT_DB_PATH)
+    if res.get("ok"):
+        audit("library_rename", id=res["library"]["id"], name=new_name)
+    return res
+
+
+def delete_library(ident):
+    cur = library_info()
+    res = _libraries.delete_library(HERE, ident, _DEFAULT_DB_PATH, cur.get("id"))
+    if res.get("ok"):
+        audit("library_delete", id=res.get("deleted"), name=res.get("name", ""))
+    return res
+
+
+# ---------- 备份 / 恢复 ----------
+
+def create_backup():
+    res = _backup.create_backup(HERE, DB_PATH, CONFIG_PATH, LOG_DIR, os.path.join(HERE, "mcp_servers.json"))
+    if res.get("ok"):
+        audit("backup_create", name=res.get("name"), size=res.get("size"))
+    return res
+
+
+def list_backups():
+    return _backup.list_backups(HERE)
+
+
+def restore_backup(zip_path, restore_config=True):
+    res = _backup.restore_backup(HERE, DB_PATH, CONFIG_PATH, zip_path, restore_config=restore_config)
+    if res.get("ok"):
+        clear_cache()
+        if res.get("restored_config"):
+            try:
+                apply_config(load_config())
+            except Exception:
+                pass
+        audit("backup_restore", name=os.path.basename(str(res.get("from") or "")),
+              docs=res.get("docs"), chunks=res.get("chunks"))
+    return res
+
+
 def agent_stream(question, top_k=None, max_rounds=4, history=None):
     """带工具调用（本地工具 + MCP 工具）的问答主循环，产出与网页 SSE 相同结构的事件字典：
     status / tool / tool_result / delta / reset / sources / final / done / error
@@ -1691,6 +2076,27 @@ def agent_stream(question, top_k=None, max_rounds=4, history=None):
         for ev in _general_stream(question, hist, long_answer=long_answer):
             yield ev
         return
+
+    # 回答缓存：仅对资料类问题且无多轮历史时生效（相同/相似问直接复用上次回答）
+    use_cache = bool(ANSWER_CACHE) and not hist
+    if use_cache:
+        hit = _cache_lookup(question)
+        if hit:
+            elapsed = round(time.time() - t0, 1)
+            if hit.get("exact"):
+                yield {"type": "status", "message": "命中回答缓存（相同问题，秒回）"}
+            else:
+                yield {"type": "status", "message": "命中回答缓存（相似问 %.2f，秒回）" % hit.get("sim", 0)}
+            srcs = hit.get("sources") or []
+            if srcs:
+                yield {"type": "sources", "sources": srcs, "elapsed": elapsed, "cached": True}
+            yield {"type": "final", "answer": hit.get("answer", ""), "fixes": 0, "elapsed": elapsed,
+                   "hint": "", "cached": True, "cache_sim": hit.get("sim", 1.0),
+                   "cache_exact": bool(hit.get("exact"))}
+            audit("ask", question=question[:200], elapsed=elapsed, tools=hit.get("tools") or [],
+                  cached=True, sources=len(srcs))
+            yield {"type": "done"}
+            return
 
     mcp = get_mcp()
     tools = LOCAL_TOOLS + mcp.tool_specs()
@@ -1904,12 +2310,30 @@ def agent_stream(question, top_k=None, max_rounds=4, history=None):
             pass
         audit("evidence_retry", question=question[:200], strong=strong, ok=retry_ok)
     hint = _refusal_hint(fixed)
+    cloud_used = False
+    if _should_cloud(question, fixed, sources, long_answer=long_answer):
+        yield {"type": "status", "message": "本地模型未能给出可靠回答，正在调用云端模型…"}
+        try:
+            ans_c = cloud_chat(question, sources, hist=hist, long_answer=long_answer)
+            if ans_c.strip():
+                fixed, fixes = fix_citations(ans_c, sources)
+                fixed = tidy_answer(fixed)
+                cloud_used = True
+                hint = _refusal_hint(fixed)
+                audit("cloud_fallback", question=question[:200], ok=True, chars=len(fixed))
+            else:
+                audit("cloud_fallback", question=question[:200], ok=False, error="empty")
+        except Exception as e:
+            audit("cloud_fallback", question=question[:200], ok=False, error=str(e)[:120])
+    if use_cache and fixed and not _is_refusal(fixed) and len(fixed) <= 2000:
+        _cache_store(question, fixed, _source_dicts(sources), used_tools)
     if sources:
         yield {"type": "sources", "sources": _source_dicts(sources), "elapsed": round(time.time() - t0, 1)}
     elapsed = round(time.time() - t0, 1)
-    yield {"type": "final", "answer": fixed, "fixes": fixes, "elapsed": elapsed, "hint": hint}
+    yield {"type": "final", "answer": fixed, "fixes": fixes, "elapsed": elapsed, "hint": hint,
+           "cloud": cloud_used}
     audit("ask", question=question[:200], elapsed=elapsed, tools=used_tools, fixes=fixes,
-          refused=bool(hint), sources=len(sources))
+          refused=bool(hint), sources=len(sources), cached=False, cloud=cloud_used)
     yield {"type": "done"}
 
 
@@ -1936,6 +2360,78 @@ def cmd_ask(question, k=None):
             print("出错：" + ev["message"])
 
 
+def cmd_lib(action, name="", new_name=""):
+    if action == "list":
+        info = list_libraries()
+        print("当前知识库：%s（%s）" % (info["current"]["name"], info["current"]["path"]))
+        for it in info["libraries"]:
+            mark = "*" if it.get("current") else " "
+            print(" %s %-14s [%s] %d 个文件 / %d 个片段  %s" % (
+                mark, it["name"], it["id"], it.get("docs", 0), it.get("chunks", 0), it["path"]))
+    elif action == "create":
+        res = create_library(name)
+        print(("已创建知识库：%s" % name) if res.get("ok") else ("创建失败：" + res.get("error", "")))
+    elif action == "switch":
+        res = switch_library(name)
+        print(("已切换到知识库：%s" % res["library"]["name"]) if res.get("ok") else ("切换失败：" + res.get("error", "")))
+    elif action == "rename":
+        res = rename_library(name, new_name)
+        print(("已重命名为：%s" % new_name) if res.get("ok") else ("重命名失败：" + res.get("error", "")))
+    elif action == "delete":
+        res = delete_library(name)
+        print(("已删除知识库：%s" % res.get("name", name)) if res.get("ok") else ("删除失败：" + res.get("error", "")))
+
+
+def cmd_backup():
+    res = create_backup()
+    if res.get("ok"):
+        print("已备份到：%s（%.1f KB，%d 个文件 / %d 个片段）" % (
+            res["path"], res.get("size", 0) / 1024.0,
+            (res.get("manifest") or {}).get("docs", 0), (res.get("manifest") or {}).get("chunks", 0)))
+    else:
+        print("备份失败：" + res.get("error", "未知错误"))
+
+
+def cmd_backups():
+    items = list_backups()
+    if not items:
+        print("还没有备份（先运行 python rag.py backup）")
+        return
+    for it in items:
+        print("%s  %.1f KB  %s  %d 文件 / %d 片段" % (
+            it["name"], it["size"] / 1024.0, it.get("created_at") or "", it.get("docs", 0), it.get("chunks", 0)))
+
+
+def cmd_restore(path, restore_config=True):
+    res = restore_backup(path, restore_config=restore_config)
+    if res.get("ok"):
+        print("已恢复知识库：%d 个文件 / %d 个片段%s" % (
+            res.get("docs", 0), res.get("chunks", 0), "（含 config.json）" if res.get("restored_config") else ""))
+    else:
+        print("恢复失败：" + res.get("error", "未知错误"))
+
+
+def cmd_cache(clear=False):
+    if clear:
+        n = clear_answer_cache()
+        print("已清空回答缓存（%d 条）" % n)
+        return
+    st = answer_cache_stats()
+    print("回答缓存：%d 条，累计命中 %d 次" % (st.get("count", 0), st.get("hits", 0)))
+    print("缓存开关：%s  相似问阈值：%.2f  TTL：%d 秒  条数上限：%d" % (
+        "开" if ANSWER_CACHE else "关", ANSWER_CACHE_SIM, ANSWER_CACHE_TTL, ANSWER_CACHE_SIZE))
+
+
+def cmd_images(path, out_dir=None):
+    saved = extract_images(path, out_dir)
+    if not saved:
+        print("没有导出图片（仅支持 docx / pptx / xlsx / pdf，且文档内需有内嵌图片）")
+        return
+    print("已导出 %d 张图片到：%s" % (len(saved), os.path.dirname(saved[0])))
+    for p in saved:
+        print("  " + p)
+
+
 def main():
     ap = argparse.ArgumentParser(description="本机资料检索 Agent（最小可用版）")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1954,6 +2450,20 @@ def main():
     p = sub.add_parser("reindex", help="重新解析并向量化单个文件")
     p.add_argument("path")
     sub.add_parser("doctor", help="体检：配置、索引、Ollama、MCP 工具")
+    p = sub.add_parser("lib", help="多知识库：list / create / switch / delete / rename")
+    p.add_argument("action", choices=["list", "create", "switch", "delete", "rename"])
+    p.add_argument("name", nargs="?", default="")
+    p.add_argument("new_name", nargs="?", default="")
+    sub.add_parser("backup", help="备份知识库、配置、审计日志为 zip（backups/ 目录）")
+    sub.add_parser("backups", help="列出已有备份")
+    p = sub.add_parser("restore", help="从备份 zip 恢复知识库（可选同时恢复配置）")
+    p.add_argument("path")
+    p.add_argument("--no-config", action="store_true", help="只恢复知识库，不恢复 config.json")
+    p = sub.add_parser("cache", help="查看回答缓存统计")
+    p.add_argument("--clear", action="store_true", help="清空回答缓存")
+    p = sub.add_parser("images", help="导出文档内嵌图片（docx / pptx / xlsx / pdf）")
+    p.add_argument("path")
+    p.add_argument("out_dir", nargs="?", default=None)
     args = ap.parse_args()
     if args.cmd == "index":
         cmd_index(args.directory)
@@ -1971,6 +2481,18 @@ def main():
         cmd_reindex(args.path)
     elif args.cmd == "doctor":
         cmd_doctor()
+    elif args.cmd == "lib":
+        cmd_lib(args.action, args.name, args.new_name)
+    elif args.cmd == "backup":
+        cmd_backup()
+    elif args.cmd == "backups":
+        cmd_backups()
+    elif args.cmd == "restore":
+        cmd_restore(args.path, restore_config=not args.no_config)
+    elif args.cmd == "cache":
+        cmd_cache(clear=args.clear)
+    elif args.cmd == "images":
+        cmd_images(args.path, args.out_dir)
 
 
 if __name__ == "__main__":

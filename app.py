@@ -83,6 +83,7 @@ def selftest():
             except Exception as e:
                 log("parser %s: MISSING %s" % (mod, e))
         log("html:", webui.HTML_PATH, os.path.exists(webui.HTML_PATH))
+        os.environ.setdefault("RAG_NO_AUTO_INDEX", "1")   # 自检期间不自动触发索引
         srv, port = webui.start_server(0, info.get("dir") or rag.CONFIG.get("default_dir") or r"D:\dataindex")
         import urllib.error
         import urllib.request
@@ -94,10 +95,22 @@ def selftest():
         log("http_status:", st.get("docs"), st.get("chunks"), st.get("dir"))
         log("ollama:", st.get("ollama", {}).get("ok"), "missing:", st.get("ollama", {}).get("missing"))
         log("pending_changes:", st.get("pending", {}).get("total"))
+        log("library:", (st.get("library") or {}).get("name"), "cache:", (st.get("cache") or {}).get("count"),
+            "cloud:", st.get("cloud"))
         req = urllib.request.Request("http://127.0.0.1:%d/api/config" % port, headers=auth)
         with op.open(req, timeout=15) as r:
             cg = json.loads(r.read().decode("utf-8"))
-        log("config_api:", "config" in cg, "keys:", len(cg.get("config", {})))
+        log("config_api:", "config" in cg, "keys:", len(cg.get("config", {})),
+            "key_masked:", cg.get("config", {}).get("cloud_api_key") == "",
+            "key_set_flag:", "cloud_api_key_set" in cg.get("config", {}))
+        req = urllib.request.Request("http://127.0.0.1:%d/api/libraries" % port, headers=auth)
+        with op.open(req, timeout=15) as r:
+            ll = json.loads(r.read().decode("utf-8"))
+        log("libraries_api:", ll.get("ok"), "count:", len(ll.get("libraries", [])))
+        req = urllib.request.Request("http://127.0.0.1:%d/api/backups" % port, headers=auth)
+        with op.open(req, timeout=15) as r:
+            bb = json.loads(r.read().decode("utf-8"))
+        log("backups_api:", bb.get("ok"), "count:", len(bb.get("backups", [])))
         req = urllib.request.Request("http://127.0.0.1:%d/api/index/status" % port, headers=auth)
         with op.open(req, timeout=15) as r:
             jb = json.loads(r.read().decode("utf-8"))

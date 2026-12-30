@@ -18,4 +18,4 @@ jobs:
       - name: 离线单元测试（不依赖 Ollama）
         run: python -m unittest discover -s tests -v
       - name: 语法检查
-        run: python -m py_compile rag.py webui.py app.py mcp_client.py eval_auto.py eval_web.py ragcore/__init__.py ragcore/parsing.py ragcore/store.py ragcore/security.py ragcore/sessions.py
+        run: python -m py_compile rag.py webui.py app.py mcp_client.py eval_auto.py eval_web.py ragcore/__init__.py ragcore/parsing.py ragcore/store.py ragcore/security.py ragcore/sessions.py ragcore/cache.py ragcore/backup.py ragcore/libraries.py

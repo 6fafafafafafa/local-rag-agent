@@ -82,6 +82,10 @@ def status():
             "ollama": rag.ollama_status(),
             "pending": rag.pending_changes(info),
             "index_job": job_snapshot(),
+            "library": rag.library_info(),
+            "cache": rag.answer_cache_stats(),
+            "cloud": rag.cloud_configured(),
+            "auto_index": auto_index_state(),
             "mcp": {"servers": [s.name for s in mcp.servers],
                     "tools": [t["function"]["name"] for t in mcp.tool_specs()],
                     "errors": mcp.errors}}
@@ -176,19 +180,30 @@ def cancel_index_job():
     return {"ok": True}
 
 
+def _mask_config(cfg):
+    """脱敏：API Key 不回传明文，只用 cloud_api_key_set 标明是否已配置。"""
+    c = dict(cfg)
+    key = str(c.get("cloud_api_key") or "")
+    c["cloud_api_key"] = ""
+    c["cloud_api_key_set"] = bool(key)
+    return c
+
+
 def config_public():
-    return {"config": dict(rag.CONFIG), "defaults": dict(rag.DEFAULT_CONFIG),
+    return {"config": _mask_config(rag.CONFIG), "defaults": _mask_config(rag.DEFAULT_CONFIG),
             "config_path": rag.CONFIG_PATH, "db_path": rag.DB_PATH}
 
 
 def update_config(patch):
     global DEFAULT_DIR
+    if isinstance(patch, dict) and patch.get("cloud_api_key") == "***":
+        patch = {k: v for k, v in patch.items() if k != "cloud_api_key"}
     ok, res = rag.update_config(patch)
     if not ok:
         return {"ok": False, "error": res}
     if res.get("default_dir"):
         DEFAULT_DIR = str(res["default_dir"])
-    return {"ok": True, "config": dict(rag.CONFIG)}
+    return {"ok": True, "config": _mask_config(rag.CONFIG)}
 
 
 def open_document(path):
@@ -305,6 +320,199 @@ def doc_action(body, reindex=False):
     return res
 
 
+# ---------- 多知识库 / 备份恢复 / 回答缓存 ----------
+
+def _job_running():
+    with _INDEX_LOCK:
+        return bool(_INDEX_JOB["running"])
+
+
+def libraries_list():
+    res = rag.list_libraries()
+    return {"ok": True, "current": res["current"], "libraries": res["libraries"]}
+
+
+def library_action(body):
+    global DEFAULT_DIR
+    action = str(body.get("action") or "list")
+    ident = body.get("id") or body.get("name") or ""
+    if action == "list":
+        return libraries_list()
+    if action in ("switch", "select"):
+        if _job_running():
+            return {"ok": False, "error": "索引任务运行中，请稍后再切换知识库"}
+        res = rag.switch_library(ident)
+        if res.get("ok"):
+            try:
+                d = rag.db_info().get("dir")
+                if d:
+                    DEFAULT_DIR = d
+            except Exception:
+                pass
+        res.update(libraries_list())
+        return res
+    if action == "create":
+        res = rag.create_library(body.get("name"), switch=bool(body.get("switch")))
+        if res.get("ok") and body.get("switch"):
+            try:
+                d = rag.db_info().get("dir")
+                if d:
+                    DEFAULT_DIR = d
+            except Exception:
+                pass
+        res.update(libraries_list())
+        return res
+    if action == "rename":
+        res = rag.rename_library(ident, body.get("new_name"))
+        res.update(libraries_list())
+        return res
+    if action == "delete":
+        if _job_running():
+            return {"ok": False, "error": "索引任务运行中，请稍后再删除知识库"}
+        res = rag.delete_library(ident)
+        res.update(libraries_list())
+        return res
+    return {"ok": False, "error": "未知操作：%s" % action}
+
+
+def backup_create():
+    res = rag.create_backup()
+    res["backups"] = rag.list_backups()
+    return res
+
+
+def backups_list():
+    return {"ok": True, "backups": rag.list_backups()}
+
+
+def backup_restore(body):
+    global DEFAULT_DIR
+    if _job_running():
+        return {"ok": False, "error": "索引任务运行中，请先等待完成或取消后再恢复"}
+    restore_config = body.get("restore_config", True) is not False
+    res = rag.restore_backup(body.get("name") or body.get("path"), restore_config=restore_config)
+    if res.get("ok"):
+        try:
+            d = rag.CONFIG.get("default_dir")
+            if d:
+                DEFAULT_DIR = str(d)
+        except Exception:
+            pass
+    res["backups"] = rag.list_backups()
+    return res
+
+
+def cache_clear():
+    n = rag.clear_answer_cache()
+    return {"ok": True, "removed": n, "cache": rag.answer_cache_stats()}
+
+
+# ---------- 自动增量索引（后台守护线程） ----------
+
+_AUTO_LOCK = threading.Lock()
+_AUTO_THREAD = None
+_AUTO_STATE = {"enabled": False, "interval": 0, "last_check": 0, "last_run": 0, "last_pending": 0,
+               "runs": 0, "fail_streak": 0, "next_check": 0, "last_result": ""}
+_AUTO_KEYS = ("enabled", "interval", "last_check", "last_run", "last_pending", "runs", "fail_streak",
+              "next_check", "last_result")
+
+
+def auto_index_state():
+    with _AUTO_LOCK:
+        return {k: _AUTO_STATE[k] for k in _AUTO_KEYS}
+
+
+def auto_index_tick(now=None):
+    """检查一次是否有磁盘变化并按需启动增量索引。返回本次动作说明（"skip"/"index"/"busy"/"clean"）。"""
+    now = time.time() if now is None else now
+    enabled = bool(getattr(rag, "AUTO_INDEX", False))
+    try:
+        interval = int(getattr(rag, "AUTO_INDEX_INTERVAL", 300))
+    except Exception:
+        interval = 300
+    interval = max(30, interval)
+    with _AUTO_LOCK:
+        _AUTO_STATE["enabled"] = enabled
+        _AUTO_STATE["interval"] = interval
+        if not enabled:
+            _AUTO_STATE["next_check"] = 0
+            return "skip"
+        if now < _AUTO_STATE["next_check"]:
+            return "skip"
+        _AUTO_STATE["last_check"] = now
+        # 失败后退避：interval × 2^streak（最多 8 倍），避免坏文件反复触发
+        wait = interval * min(2 ** int(_AUTO_STATE.get("fail_streak", 0)), 8)
+        _AUTO_STATE["next_check"] = now + wait
+    if _job_running():
+        return "busy"
+    try:
+        info = rag.db_info()
+    except Exception:
+        return "skip"
+    if not info["docs"] and not info.get("indexed_at"):
+        # 从未建立过索引的库不自动触发全量索引（避免刚装好就偷偷扫盘）
+        return "clean"
+    try:
+        pend = rag.pending_changes(info)
+    except Exception:
+        return "skip"
+    total = int(pend.get("total") or 0)
+    with _AUTO_LOCK:
+        _AUTO_STATE["last_pending"] = total
+    if total <= 0:
+        return "clean"
+    try:
+        dirs = info.get("dirs") or []
+        target = dirs[0] if dirs else DEFAULT_DIR
+    except Exception:
+        target = DEFAULT_DIR
+    if not target:
+        return "skip"
+    res = start_index_job(target)
+    if not res.get("ok"):
+        return "busy"
+    with _AUTO_LOCK:
+        _AUTO_STATE["last_run"] = now
+        _AUTO_STATE["runs"] += 1
+        _AUTO_STATE["last_result"] = "pending=%d dir=%s" % (total, target)
+    rag.audit("auto_index", dir=str(target)[:200], pending=total)
+    return "index"
+
+
+def _auto_index_loop(stop_event):
+    seen_finished = 0
+    while not stop_event.wait(3.0):
+        try:
+            auto_index_tick()
+            job = job_snapshot()
+            fin = job.get("finished") or 0
+            if fin and fin != seen_finished:
+                seen_finished = fin
+                with _AUTO_LOCK:
+                    if job.get("stage") == "error":
+                        _AUTO_STATE["fail_streak"] = min(int(_AUTO_STATE.get("fail_streak", 0)) + 1, 4)
+                        wait = max(30, int(_AUTO_STATE.get("interval") or 300)) * (2 ** _AUTO_STATE["fail_streak"])
+                        _AUTO_STATE["next_check"] = time.time() + wait
+                    elif job.get("stage") == "done":
+                        _AUTO_STATE["fail_streak"] = 0
+        except Exception:
+            pass
+
+
+def start_auto_index_thread(stop_event=None):
+    """启动自动增量索引守护线程（幂等）。返回线程对象。设置环境变量 RAG_NO_AUTO_INDEX=1 可禁用。"""
+    global _AUTO_THREAD
+    if os.environ.get("RAG_NO_AUTO_INDEX") == "1":
+        return None
+    with _AUTO_LOCK:
+        if _AUTO_THREAD is not None and _AUTO_THREAD.is_alive():
+            return _AUTO_THREAD
+        ev = stop_event or threading.Event()
+        _AUTO_THREAD = threading.Thread(target=_auto_index_loop, args=(ev,), daemon=True, name="auto-index")
+        _AUTO_THREAD.start()
+        return _AUTO_THREAD
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
@@ -398,6 +606,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, docs_list())
             except Exception as e:
                 self._json(500, {"ok": False, "error": str(e)})
+        elif path == "/api/libraries":
+            try:
+                self._json(200, libraries_list())
+            except Exception as e:
+                self._json(500, {"ok": False, "error": str(e)})
+        elif path == "/api/backups":
+            try:
+                self._json(200, backups_list())
+            except Exception as e:
+                self._json(500, {"ok": False, "error": str(e)})
         else:
             self._json(404, {"error": "not found"})
 
@@ -443,6 +661,30 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/doc/reindex":
             try:
                 self._json(200, doc_action(body, reindex=True))
+            except Exception as e:
+                self._json(500, {"ok": False, "error": str(e)})
+        elif path in ("/api/library", "/api/library/switch", "/api/library/create",
+                      "/api/library/rename", "/api/library/delete"):
+            try:
+                if path != "/api/library":
+                    body = dict(body)
+                    body["action"] = path.rsplit("/", 1)[-1]
+                self._json(200, library_action(body))
+            except Exception as e:
+                self._json(500, {"ok": False, "error": str(e)})
+        elif path == "/api/cache/clear":
+            try:
+                self._json(200, cache_clear())
+            except Exception as e:
+                self._json(500, {"ok": False, "error": str(e)})
+        elif path == "/api/backup":
+            try:
+                self._json(200, backup_create())
+            except Exception as e:
+                self._json(500, {"ok": False, "error": str(e)})
+        elif path == "/api/backup/restore":
+            try:
+                self._json(200, backup_restore(body))
             except Exception as e:
                 self._json(500, {"ok": False, "error": str(e)})
         elif path == "/api/ask":
@@ -530,6 +772,7 @@ def start_server(port=0, default_dir=None):
     srv.daemon_threads = True
     t = threading.Thread(target=srv.serve_forever, name="webui-server", daemon=True)
     t.start()
+    start_auto_index_thread()
     return srv, srv.server_address[1]
 
 
