@@ -812,6 +812,8 @@ def cmd_doctor():
     print("数据库  ：%s（%s）" % (DB_PATH, "存在" if os.path.exists(DB_PATH) else "不存在"))
     print("模型配置：生成=%s  向量=%s  top_k=%d  num_ctx=%d  keep_alive=%s" % (
         CHAT_MODEL, EMBED_MODEL, TOP_K, CHAT_OPTIONS.get("num_ctx", 0), KEEP_ALIVE))
+    print("可用内存：约 %.0f MB（低于 %d MB 时查询向量化会先卸载生成模型再加载向量模型）" % (
+        _available_phys_mb(), _EMBED_NEED_FREE_MB))
     info = db_info()
     print("索引目录：%s" % (info["dir"] or "（未记录）"))
     print("索引概况：%d 个文件、%d 个片段，最近索引 %s" % (

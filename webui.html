@@ -410,7 +410,8 @@ function addMsg(role, text) {
 function renderSources(bot, ev) {
   const d = document.createElement('details');
   d.className = 'sources';
-  d.innerHTML = '<summary>来源（' + ev.sources.length + '）· 检索 ' + ev.elapsed + 's</summary>' +
+  const et = (ev.elapsed === '-' || ev.elapsed === undefined || ev.elapsed === null) ? '历史记录' : ('检索 ' + ev.elapsed + 's');
+  d.innerHTML = '<summary>来源（' + ev.sources.length + '）· ' + et + '</summary>' +
     ev.sources.map(s =>
       '<div class="src"><div class="head"><span class="srclink" data-path="' + esc(s.path) + '" title="点击用系统默认程序打开该文件">[' + s.n + '] ' + esc(s.file) + '</span> · ' + esc(s.heading) + ' · 片段#' + s.seq + '</div>' +
       '<div class="meta">相似度 ' + s.score + ' ｜ 关键词 ' + s.kw + '</div>' +

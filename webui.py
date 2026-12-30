@@ -7,7 +7,6 @@ r"""本机资料检索 Agent 的轻量 Web 界面（零第三方依赖，只用�
   python webui.py --port 7860 --dir "D:\dataindex" --open
 """
 import argparse
-import contextlib
 import io
 import json
 import os
