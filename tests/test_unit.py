@@ -295,10 +295,18 @@ class IntentTest(unittest.TestCase):
 
     def test_classify(self):
         c = lambda q: rag.classify_question(q, mode="rules")
-        for q in ("下午好", "晚上好！", "你好", "谢谢", "你是谁", "你能做什么", "再见"):
+        for q in ("下午好", "晚上好！", "你好", "谢谢", "你是谁", "你能做什么", "再见", "你好呀", "下午好！"):
             self.assertEqual(c(q), "smalltalk", q)
-        for q in ("现在几点了？", "今天几号", "今天星期几", "现在是什么时间", "今年是哪年"):
+        for q in ("现在几点了？", "今天几号", "今天星期几", "现在是什么时间", "今年是哪年",
+                  "今天星期几呢？", "请问现在几点了", "今天几号啊"):
             self.assertEqual(c(q), "time", q)
+        # 整句匹配：带其他请求的复合句不能被时间/问候规则截断
+        for q in ("今天星期几，帮我翻译一下这句话", "今天几号，顺便讲个笑话", "现在几点，顺便写首诗",
+                  "你好，帮我翻译一下这句话", "下午好，帮我写一段自我介绍"):
+            self.assertEqual(c(q), "general", q)
+        # 复合句里若还有资料域词/其他工具词，仍走检索与工具
+        self.assertEqual(c("今天几号，顺便说说报销标准"), "rag")
+        self.assertEqual(c("今天星期几，清远天气怎么样"), "rag")
         for q in ("讲个笑话", "1+1 等于几", "写一首关于春天的诗", "什么是 RAG", "陪我聊聊天"):
             self.assertEqual(c(q), "general", q)
         for q in ("你好，报销标准是什么？", "一线城市出差住宿每晚上限是多少元？", "公司年会在几月份举办？",
